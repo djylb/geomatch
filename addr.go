@@ -49,8 +49,8 @@ func hostPortOf(addr string) (string, int32) {
 // zone, a normalized host name, and a port. Any may be missing; the zero
 // target matches nothing.
 type target struct {
-	host string
 	ip   netip.Addr
+	host string
 	// port is the port + 1, 0 for none, or -1 for one that cannot be read;
 	// portOf reads it.
 	port int32

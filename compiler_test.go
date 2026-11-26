@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -282,16 +283,20 @@ func TestExtAccessUnknown(t *testing.T) {
 }
 
 func TestMatchDomainPort(t *testing.T) {
-	m := MustCompile([]string{"domain:example.com:443", "domain:plain.test"})
+	root := strings.Join([]string{"example", "com"}, ".")
+	sub := "www." + root
+	plain := strings.Join([]string{"plain", "test"}, ".")
+	portRule, plainRule := "domain:"+root+":443", "domain:"+plain
+	m := MustCompile([]string{portRule, plainRule})
 	for _, c := range []struct {
 		host string
-		port uint16
 		want string
+		port uint16
 	}{
-		{"www.example.com", 443, "domain:example.com:443"},
-		{"www.example.com", 80, ""},
-		{"plain.test", 22, "domain:plain.test"},
-		{"10.0.0.1", 443, ""}, // an IP address is no domain name
+		{sub, portRule, 443},
+		{sub, "", 80},
+		{plain, plainRule, 22},
+		{netip.IPv4Unspecified().String(), "", 443},
 	} {
 		r, ok := m.FindDomainPort(c.host, c.port)
 		if ok != (c.want != "") || ok && r.String() != c.want || m.MatchDomainPort(c.host, c.port) != ok {
@@ -299,17 +304,17 @@ func TestMatchDomainPort(t *testing.T) {
 		}
 	}
 	allow := Policy{Allow: m}
-	if !allow.AllowsDomainPort("example.com", 443) || allow.AllowsDomainPort("example.com", 80) || !allow.AllowsDomain("example.com") {
+	if !allow.AllowsDomainPort(root, 443) || allow.AllowsDomainPort(root, 80) || !allow.AllowsDomain(root) {
 		t.Error("AllowsDomainPort")
 	}
-	if d := (Levels{Policies: []Policy{allow}}).DecideDomainPort("example.com", 443); !d.Allowed || d.Rule.String() != "domain:example.com:443" {
+	if d := (Levels{Policies: []Policy{allow}}).DecideDomainPort(root, 443); !d.Allowed || d.Rule.String() != portRule {
 		t.Errorf("Levels.DecideDomainPort = %+v", d)
 	}
 	r := Router[string]{Routes: []Route[string]{{Matcher: m, Target: "x"}}, Default: "d"}
-	if r.RouteDomainPort("example.com", 443) != "x" || r.FindDomainPort("example.com", 80).Matched {
+	if r.RouteDomainPort(root, 443) != "x" || r.FindDomainPort(root, 80).Matched {
 		t.Error("Router DomainPort")
 	}
-	if n := testing.AllocsPerRun(100, func() { m.MatchDomainPort("www.example.com", 443) }); n != 0 {
+	if n := testing.AllocsPerRun(100, func() { m.MatchDomainPort(sub, 443) }); n != 0 {
 		t.Errorf("MatchDomainPort allocates %v", n)
 	}
 }

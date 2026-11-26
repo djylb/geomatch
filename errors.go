@@ -60,11 +60,11 @@ func (e *KindError) Is(target error) bool {
 
 // classError is an error that errors.Is also reports as its class.
 type classError struct {
-	msg   string
 	class error
+	msg   string
 }
 
-func classed(msg string, class error) error { return &classError{msg, class} }
+func classed(msg string, class error) error { return &classError{msg: msg, class: class} }
 
 func (e *classError) Error() string        { return e.msg }
 func (e *classError) Is(target error) bool { return target == e.class }
@@ -90,12 +90,12 @@ func withClass(err, class error) error {
 // RuleError reports a rule that was rejected or skipped, and why. errors.Is
 // tells ErrInvalidRule from ErrGeoData.
 type RuleError struct {
+	Err error
+	// Rule is the trimmed spelling, or empty when it exceeds MaxRuleLen.
+	Rule string
 	// Index is the position of the rule in the slice given to ParseRules or
 	// Compile.
 	Index int
-	// Rule is the trimmed spelling, or empty when it exceeds MaxRuleLen.
-	Rule string
-	Err  error
 }
 
 // Error describes the rule and the cause, without Index, which RuleErrors

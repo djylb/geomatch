@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -135,6 +136,25 @@ func TestLiveOwnsParsedRulesAndErrors(t *testing.T) {
 		}
 		rules[0].Ports[0] = PortRange{5, 5}
 		err = l.UpdateRules(rules)
+	}
+}
+
+func TestLiveOwnsPathError(t *testing.T) {
+	pathErr := &fs.PathError{Op: "open", Path: "site", Err: syscall.EIO}
+	geo := NewGeoData(GeoFiles{Site: "site", FS: openFunc(func(string) (fs.File, error) {
+		return nil, pathErr
+	})})
+	l, err := NewLive(Compiler{GeoData: geo}, []string{"geosite:a"})
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatal(err)
+	}
+	pathErr.Err = fs.ErrNotExist
+	saved := l.Err()
+	if !errors.Is(saved, syscall.EIO) {
+		t.Fatalf("saved error lost the syscall cause: %v", saved)
+	}
+	if e, ok := errors.AsType[*fs.PathError](saved); !ok || e == pathErr || !errors.Is(e.Err, syscall.EIO) {
+		t.Fatalf("saved path error = %v", e)
 	}
 }
 
@@ -631,14 +651,14 @@ func TestLiveInputBudgets(t *testing.T) {
 func TestSiteValueRules(t *testing.T) {
 	name := func(label string) string { return strings.Join([]string{label, "test"}, ".") }
 	for _, tc := range []struct {
-		kind                DomainType
 		prefix, value, host string
+		kind                DomainType
 		ok                  bool
 	}{
-		{DomainKeyword, "keyword:", "a。", name("a"), true},
-		{DomainRoot, "domain:", strings.ReplaceAll(name("bücher"), ".", "。"), name("BÜCHER"), true},
-		{DomainKeyword, "keyword:", "例子", name("例子"), true},
-		{DomainFull, "full:", strings.Join([]string{"127", "1"}, "."), "", false},
+		{"keyword:", "a。", name("a"), DomainKeyword, true},
+		{"domain:", strings.ReplaceAll(name("bücher"), ".", "。"), name("BÜCHER"), DomainRoot, true},
+		{"keyword:", "例子", name("例子"), DomainKeyword, true},
+		{"full:", strings.Join([]string{"127", "1"}, "."), "", DomainFull, false},
 	} {
 		m, e := Compile([]string{tc.prefix + tc.value})
 		data := encodeDat(datEntry{code: "A", domains: []Domain{{Type: tc.kind, Value: tc.value}}})

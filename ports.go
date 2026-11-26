@@ -29,8 +29,8 @@ func (r PortRange) String() string {
 // read, and where: Offset is the byte offset in the rule as RuleError.Rule
 // quotes it.
 type SyntaxError struct {
-	Offset int
 	Msg    string
+	Offset int
 }
 
 func (e *SyntaxError) Error() string {
@@ -306,10 +306,10 @@ func schemePort(scheme string) int32 {
 // hold it, so that a query looks up its port's interval by binary search and
 // queries those groups only.
 type portIndex struct {
+	all    *Matcher   // every rule with ports, without them
 	starts []uint16   // the first port of each interval; starts[0] is 0
 	cover  [][]uint32 // the groups of each interval, or nil: see fallback
 	groups []portGroup
-	all    *Matcher // every rule with ports, without them
 	// fallback is set when the intervals times the groups would take too
 	// much memory, as with many nested ranges: queries then test the ports
 	// of every group.
@@ -317,8 +317,8 @@ type portIndex struct {
 }
 
 type portGroup struct {
-	ports []PortRange
 	m     *Matcher
+	ports []PortRange
 }
 
 // maxCover bounds the entries of portIndex.cover, against the quadratic

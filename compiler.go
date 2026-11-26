@@ -349,11 +349,11 @@ func (c Compiler) compile(n int, read func(*ruleReader, int) (string, Rule, erro
 // ruleReader parses the rules of one call, counting them for the limits.
 type ruleReader struct {
 	c              *Compiler
-	view           view
-	plain          RuleKind    // the kind of plain domains
 	regexp         *hostRegexp // compiled expression of the current input
 	plainErr       error       // of an invalid Compiler.PlainDomain
+	view           view
 	rules, regexps int
+	plain          RuleKind // the kind of plain domains
 }
 
 func (c Compiler) reader(v view) *ruleReader {

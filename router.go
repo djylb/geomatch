@@ -25,8 +25,8 @@ import (
 // with ports. A Router is safe for concurrent use while its fields are not
 // changed.
 type Router[T any] struct {
-	Routes  []Route[T]
 	Default T
+	Routes  []Route[T]
 }
 
 // Route is a route of a Router: addresses that Matcher matches go to
@@ -41,13 +41,13 @@ type Route[T any] struct {
 // that decided.
 type Routed[T any] struct {
 	Target T
+	// Rule is the first rule of the route that matched.
+	Rule RuleView
+	// Index is the position of the route in Routes, or -1 for the default.
+	Index int
 	// Matched reports whether a route matched; otherwise Target is the
 	// Router's Default.
 	Matched bool
-	// Index is the position of the route in Routes, or -1 for the default.
-	Index int
-	// Rule is the first rule of the route that matched.
-	Rule RuleView
 }
 
 // String describes r for logs, as "proxy by geosite:google (route 2)" or

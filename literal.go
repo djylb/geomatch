@@ -15,9 +15,9 @@ type literalIndex struct {
 
 type acNode struct {
 	edges []acEdge // sorted by byte
+	out   []int32  // ids of the literals ending exactly here
 	fail  int32
-	dict  int32   // the nearest node on the fail chain with literals, or 0
-	out   []int32 // ids of the literals ending exactly here
+	dict  int32 // the nearest node on the fail chain with literals, or 0
 }
 
 type acEdge struct {

@@ -58,21 +58,29 @@ func TestPolicyLists(t *testing.T) {
 }
 
 func TestLevelsFirstMatch(t *testing.T) {
-	global := Policy{Allow: MustCompile([]string{"10.1.0.0/16"}), Deny: MustCompile([]string{"10.0.0.0/8"}), Priority: AllowFirst}
-	user := Policy{Deny: MustCompile([]string{"10.1.2.0/24", "192.0.2.0/24"})}
-	tunnel := Policy{Allow: MustCompile([]string{"192.0.2.7", "198.51.100.0/24"})}
+	private := netip.AddrFrom4([4]byte{10, 1, 2, 3})
+	privateOutside := netip.AddrFrom4([4]byte{10, 2, 0, 1})
+	blocked := netip.AddrFrom4([4]byte{192, 0, 2, 7})
+	viaTunnel := netip.AddrFrom4([4]byte{198, 51, 100, 9})
+	unmatched := netip.AddrFrom4([4]byte{203, 0, 113, 1}).String()
+	prefix := func(ip netip.Addr, bits int) string { return netip.PrefixFrom(ip, bits).Masked().String() }
+	globalAllow, globalDeny := prefix(private, 16), prefix(private, 8)
+	userDeny, tunnelAllow := prefix(blocked, 24), prefix(viaTunnel, 24)
+	global := Policy{Allow: MustCompile([]string{globalAllow}), Deny: MustCompile([]string{globalDeny}), Priority: AllowFirst}
+	user := Policy{Deny: MustCompile([]string{prefix(private, 24), userDeny})}
+	tunnel := Policy{Allow: MustCompile([]string{blocked.String(), tunnelAllow})}
 	l := Levels{FirstMatch: true, Policies: []Policy{global, user, {}, tunnel}}
 	cases := []struct {
 		addr    string
-		allowed bool
-		level   int
 		rule    string
+		level   int
+		allowed bool
 	}{
-		{"10.1.2.3", true, 0, "10.1.0.0/16"}, // global allows over the user's denial
-		{"10.2.0.1", false, 0, "10.0.0.0/8"},
-		{"192.0.2.7", false, 1, "192.0.2.0/24"}, // the user denies over the tunnel's allowance
-		{"198.51.100.9", true, 3, "198.51.100.0/24"},
-		{"203.0.113.1", true, -1, ""}, // no level's rules match
+		{private.String(), globalAllow, 0, true}, // global allows over the user's denial
+		{privateOutside.String(), globalDeny, 0, false},
+		{blocked.String(), userDeny, 1, false}, // the user denies over the tunnel's allowance
+		{viaTunnel.String(), tunnelAllow, 3, true},
+		{unmatched, "", -1, true},
 	}
 	for _, tc := range cases {
 		d := l.Decide(tc.addr)
@@ -81,12 +89,12 @@ func TestLevelsFirstMatch(t *testing.T) {
 		}
 	}
 	l.DenyUnmatched = true
-	if d := l.Decide("203.0.113.1"); d.Allowed || d.Level != -1 || l.Allows("203.0.113.1") {
+	if d := l.Decide(unmatched); d.Allowed || d.Level != -1 || l.Allows(unmatched) {
 		t.Errorf("DenyUnmatched: %+v", d)
 	}
 	// Specific settings first: the tunnel overrides everything.
 	rev := Levels{FirstMatch: true, Policies: []Policy{tunnel, user, global}}
-	if !rev.Allows("192.0.2.7") || rev.Allows("10.1.2.3") {
+	if !rev.Allows(blocked.String()) || rev.Allows(private.String()) {
 		t.Error("reversed levels")
 	}
 	// DenyUnmatched only applies with FirstMatch.

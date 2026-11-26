@@ -11,9 +11,9 @@ import (
 // liveList holds the Lives compiled with a GeoData, weakly, so that a Live
 // the program no longer uses goes without being removed.
 type liveList struct {
-	mu    sync.Mutex
 	lives []weak.Pointer[Live]
 	limit int // length at which add drops the Lives gone, to bound the list
+	mu    sync.Mutex
 }
 
 func (g *GeoData) addLive(l *Live) {

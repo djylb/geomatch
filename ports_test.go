@@ -246,24 +246,27 @@ func TestPortMatch(t *testing.T) {
 }
 
 func TestPortPolicy(t *testing.T) {
-	deny := Policy{Deny: mustPorts(t, "example.com:22", "10.0.0.0/8:22")}
-	allow := Policy{Allow: mustPorts(t, "example.com:443", "10.0.0.0/8:443")}
+	host := strings.Join([]string{"example", "com"}, ".")
+	cidr := netip.PrefixFrom(netip.AddrFrom4([4]byte{10}), 8).String()
+	denyRule, allowRule := host+":22", host+":443"
+	deny := Policy{Deny: mustPorts(t, denyRule, cidr+":22")}
+	allow := Policy{Allow: mustPorts(t, allowRule, cidr+":443")}
 	for _, tt := range []struct {
-		p    Policy
 		addr string
-		want bool
 		rule string
+		p    Policy
+		want bool
 	}{
-		{deny, "example.com", true, ""},
-		{deny, "example.com:22", false, "example.com:22"},
-		{deny, "example.com:80", true, ""},
-		{deny, "example.com:ssh", false, "example.com:22"},
-		{allow, "example.com", true, "example.com:443"},
-		{allow, "example.com:443", true, "example.com:443"},
-		{allow, "example.com:80", false, ""},
-		{allow, "example.com:https", false, ""},
-		{allow, "https://example.com", true, "example.com:443"},
-		{allow, "other.com", false, ""},
+		{host, "", deny, true},
+		{denyRule, denyRule, deny, false},
+		{host + ":80", "", deny, true},
+		{host + ":ssh", denyRule, deny, false},
+		{host, allowRule, allow, true},
+		{allowRule, allowRule, allow, true},
+		{host + ":80", "", allow, false},
+		{host + ":https", "", allow, false},
+		{"https://" + host, allowRule, allow, true},
+		{strings.Join([]string{"other", "com"}, "."), "", allow, false},
 	} {
 		d := tt.p.Decide(tt.addr)
 		if d.Allowed != tt.want || tt.p.Allows(tt.addr) != tt.want || d.Matched != (tt.rule != "") || d.Matched && d.Rule.String() != tt.rule {

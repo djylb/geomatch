@@ -7,30 +7,29 @@ import (
 
 type builder struct {
 	geo        *GeoData // nil until a geo rule needs one, without a GeoData
-	view       view     // the files of the GeoData, read once
 	ips        ipSetBuilder
 	geoIPs     []*ipSet
 	inverse    []*ipSet
 	domains    domainSet
 	sites      []*domainSet
-	ipRules    int
-	domRules   int
 	probes     []probe
 	sourceKeys map[fileKey]bool
 	sources    []source
-
 	// The rules with ports: one builder for each set of ports, by its
 	// text, in the order first used, and one of them all.
 	groups    map[string]int
 	groupList []portBuilder
 	allPorted *builder
+	view      view // the files of the GeoData, read once
+	ipRules   int
+	domRules  int
 	portRules int
 	anyAddr   bool // a port rule, in a builder of ports
 }
 
 type portBuilder struct {
-	ports []PortRange
 	b     *builder
+	ports []PortRange
 }
 
 func newBuilder(geo *GeoData) *builder {

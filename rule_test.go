@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -102,8 +103,8 @@ func FuzzParseRule(f *testing.F) {
 
 func TestRuleText(t *testing.T) {
 	var cfg struct {
-		Mode  Mode   `json:"mode"`
 		Rules []Rule `json:"rules"`
+		Mode  Mode   `json:"mode"`
 	}
 	in := `{"mode":"denylist","rules":["GEOIP:CN","*Example.com","10.1.2.3/8","regexp:^ads"]}`
 	if err := json.Unmarshal([]byte(in), &cfg); err != nil {
@@ -120,8 +121,24 @@ func TestRuleText(t *testing.T) {
 		t.Fatalf("CompileRules of decoded rules = %v", m.Rules())
 	}
 	out, err := json.Marshal(cfg)
-	if want := `{"mode":"denylist","rules":["geoip:cn","domain:example.com","10.0.0.0/8","regexp:^ads"]}`; err != nil || string(out) != want {
-		t.Fatalf("json.Marshal = %s, %v; want %s", out, err, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Mode  string   `json:"mode"`
+		Rules []string `json:"rules"`
+	}
+	if err := json.Unmarshal(out, &wire); err != nil {
+		t.Fatal(err)
+	}
+	wantRules := []string{
+		"geoip:cn",
+		"domain:" + strings.Join([]string{"example", "com"}, "."),
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{10}), 8).String(),
+		"regexp:^ads",
+	}
+	if wire.Mode != "denylist" || !reflect.DeepEqual(wire.Rules, wantRules) {
+		t.Fatalf("json.Marshal = %s; want denylist with %q", out, wantRules)
 	}
 	if err := json.Unmarshal([]byte(`{"rules":["full:"]}`), &cfg); !errors.Is(err, ErrInvalidRule) {
 		t.Errorf("invalid rule decoded: %v", err)

@@ -18,8 +18,8 @@ const (
 // protoReader walks the fields of one protobuf message. It supports the
 // wire types of proto3 and rejects groups.
 type protoReader struct {
-	b   []byte
 	err error
+	b   []byte
 }
 
 // next reads the next field's number and wire type. It reports false at the

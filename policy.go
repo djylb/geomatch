@@ -38,13 +38,13 @@ import (
 // cannot be read, such as host:https, matches the rules with ports of Deny
 // by address and none of Allow, so that it is denied either way.
 type Policy struct {
-	// Name, if set, names the policy, as "global" or "user 7", in its
-	// Decisions and their text, such as for the levels of Levels.
-	Name string
 	// Allow and Deny are the lists: a *Matcher, or a *Live, whose Matcher
 	// the policy then follows as geodata changes.
 	Allow MatcherSource
 	Deny  MatcherSource
+	// Name, if set, names the policy, as "global" or "user 7", in its
+	// Decisions and their text, such as for the levels of Levels.
+	Name string
 	// Priority decides for an address that both lists match.
 	Priority Priority
 }
@@ -107,16 +107,16 @@ func (p Policy) AllowsHostIP(host string, ip netip.Addr) bool {
 // Decision is the answer of a Policy or Levels for an address, with the rule
 // that decided.
 type Decision struct {
+	Rule RuleView
+	// Name is the Name of the policy that decided, or "".
+	Name string
+	// Level is the index of the policy that decided among Levels, or -1 if
+	// none did. It is 0 for a single Policy.
+	Level   int
 	Allowed bool
 	// Matched reports whether a rule decided; Rule is that rule, of the
 	// allowlist if Allowed and of the denylist otherwise.
 	Matched bool
-	Rule    RuleView
-	// Level is the index of the policy that decided among Levels, or -1 if
-	// none did. It is 0 for a single Policy.
-	Level int
-	// Name is the Name of the policy that decided, or "".
-	Name string
 }
 
 // String describes d for logs, as "denied by geoip:cn (user)" or "allowed:

@@ -31,19 +31,17 @@ import (
 // pass it. Use Policy{Allow: m}. Rules without ports
 // match every query as before.
 type Matcher struct {
-	ipSets    []*ipSet     // address rules, then geoip entries shared through GeoData
-	inverse   []*ipSet     // geoip:!code and reverse_match entries
-	domSets   []*domainSet // domain rules, then geosite entries shared through GeoData
-	ports     *portIndex   // the rules with ports, or nil
+	ipSets    []*ipSet      // address rules, then geoip entries shared through GeoData
+	inverse   []*ipSet      // geoip:!code and reverse_match entries
+	domSets   []*domainSet  // domain rules, then geosite entries shared through GeoData
+	ports     *portIndex    // the rules with ports, or nil
+	explain   *explainIndex // finds the first rule that matches, for Find
+	probes    []probe       // one per compiled rule, in order, for Find
+	snapshot                // the geodata it was compiled from, for Stale
 	ipRules   int
 	domRules  int
 	portRules int
-
-	probes  []probe       // one per compiled rule, in order, for Find
-	anyAddr bool          // of a Matcher of ports: a port rule matches every address
-	explain *explainIndex // finds the first rule that matches, for Find
-
-	snapshot // the geodata it was compiled from, for Stale
+	anyAddr   bool // of a Matcher of ports: a port rule matches every address
 }
 
 // Match reports whether addr matches: its host, as HostOf extracts it, is
@@ -127,8 +125,8 @@ func (m *Matcher) Stale() bool {
 // the version of each file read.
 type snapshot struct {
 	geo     *GeoData
-	cfgGen  uint64   // of the files of geo, for stale
 	sources []source // the geodata files read, for stale
+	cfgGen  uint64   // of the files of geo, for stale
 }
 
 // stale reports whether compiling the rules again would read other geodata,
@@ -294,11 +292,11 @@ func (m *Matcher) find(t target, allow bool) (RuleView, bool) {
 
 // probe tests one compiled rule on its own, for Find.
 type probe struct {
-	rule  Rule
 	geo   *geoIPSet   // the compiled geoip entry of a geo rule
 	site  *domainSet  // the compiled geosite entry of a geo rule
 	re    *hostRegexp // of a regexp: rule, shared with its domainSet
 	ports []PortRange
+	rule  Rule
 }
 
 // RuleView refers to an immutable compiled rule. A retained view keeps the compiled probes and their geodata alive.

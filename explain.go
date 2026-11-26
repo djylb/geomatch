@@ -13,9 +13,9 @@ import (
 type explainIndex struct {
 	prefixes             map[netip.Prefix][]int
 	exact, sub           map[string][]int
-	lengths              [2][3]uint64
 	keywords             *literalIndex
 	keywordRules, others []int
+	lengths              [2][3]uint64
 }
 
 func newExplainIndex(probes []probe) *explainIndex {

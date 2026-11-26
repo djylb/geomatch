@@ -29,10 +29,10 @@ func rollHash(s string) uint64 {
 // table takes a few bytes per name beyond the names themselves.
 type domainTable struct {
 	slots []int   // index + 1; zero is empty
-	shift uint    // 64 - log2(len(slots))
 	data  string  // the names, back to back
 	ends  []int   // the end of each name in data
 	flags []uint8 // nameExact and nameSub of each name
+	shift uint    // 64 - log2(len(slots))
 	sub   bool    // some name has nameSub
 }
 

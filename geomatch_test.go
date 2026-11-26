@@ -18,8 +18,8 @@ import (
 type datEntry struct {
 	code    string
 	cidrs   []string
-	inverse bool
 	domains []Domain
+	inverse bool
 }
 
 // writeDat writes entries as a GeoIPList or GeoSiteList file into dir and

@@ -18,13 +18,13 @@ import (
 // datFile is the index of one version of a file and the entries compiled
 // from it, which every Matcher compiled with the GeoData shares.
 type datFile struct {
-	mu       sync.Mutex
 	info     *fileVersion
-	data     []byte               // the contents of a file without ReadAt
 	index    map[string]span      // by upper-case code
 	kinds    map[string]recKind   // of the codes read so far
 	ipSets   weakCache[geoIPSet]  // by code
 	siteSets weakCache[domainSet] // by code and attributes
+	data     []byte               // the contents of a file without ReadAt
+	mu       sync.Mutex
 }
 
 type span struct{ off, n int64 }
@@ -146,9 +146,9 @@ func (nopCloser) Close() error { return nil }
 // fileVersion freezes metadata from a file handle. Custom FileInfo methods
 // run outside the registry lock. Native stats also carry OS identity.
 type fileVersion struct {
+	mod  time.Time
 	stat fs.FileInfo
 	size int64
-	mod  time.Time
 }
 
 func versionOf(fi fs.FileInfo) *fileVersion {

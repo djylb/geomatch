@@ -14,9 +14,9 @@ import (
 //
 // Updates rebuild the immutable matcher once per batch. The zero IPSet is ready for use.
 type IPSet struct {
-	mu       sync.Mutex
 	prefixes map[netip.Prefix]struct{}
 	cur      atomic.Pointer[Matcher] // nil until the first change
+	mu       sync.Mutex
 }
 
 // Add adds prefixes, and single addresses as prefixes of their full length,

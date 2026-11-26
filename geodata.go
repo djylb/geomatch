@@ -33,7 +33,6 @@ const (
 
 // Domain is a geosite entry.
 type Domain struct {
-	Type DomainType
 	// Value is lowercase, except for regular expressions, which match
 	// regardless of case. The names of DomainRoot and DomainFull entries are
 	// in the form that hosts match in: without a trailing dot, and with
@@ -43,6 +42,7 @@ type Domain struct {
 	// Attrs are the lowercase attribute keys, such as "cn" or "ads", that
 	// geosite:code@attr rules select by.
 	Attrs []string
+	Type  DomainType
 }
 
 // GeoIP is a geoip entry.
@@ -68,21 +68,25 @@ type GeoIP struct {
 // its files while it runs. The methods are safe for concurrent use. The zero
 // GeoData has no files.
 type GeoData struct {
-	mu         sync.Mutex
-	cfg        GeoFiles
-	cfgGen     uint64 // counts SetFiles
-	gen        uint64 // counts SetFiles and changes seen in files
 	files      map[fileKey]*datFile
 	tracked    map[fileKey]*fileVersion
 	missing    map[fileKey]bool     // files that did not exist, for Check
 	siteCombos weakCache[domainSet] // merged entries by comboKey
 	ipCombos   weakCache[ipSet]
-
-	lives liveList // the Lives compiled with the GeoData, for RefreshLives
+	lives      liveList // the Lives compiled with the GeoData, for RefreshLives
+	cfg        GeoFiles
+	cfgGen     uint64 // counts SetFiles
+	gen        uint64 // counts SetFiles and changes seen in files
+	mu         sync.Mutex
 }
 
 // GeoFiles are the files of a GeoData.
 type GeoFiles struct {
+	// FS, if set, holds the files, such as an embed.FS or an fs.FS of data
+	// fetched at run time. The file paths are then slash-separated paths
+	// within FS. Nil reads the operating system's files.
+	// A custom FS must enforce the directory boundary of ExtLocal, including symlinks.
+	FS fs.FS
 	// IP is the geoip.dat file of geoip: rules.
 	IP string
 	// Site is the geosite.dat file of geosite: rules.
@@ -93,11 +97,6 @@ type GeoFiles struct {
 	// relative names cannot be read, never relative to the working
 	// directory.
 	Dir string
-	// FS, if set, holds the files, such as an embed.FS or an fs.FS of data
-	// fetched at run time; the paths above are then slash-separated paths
-	// in it. Nil reads the operating system's files.
-	// A custom FS must enforce the directory boundary of ExtLocal, including symlinks.
-	FS fs.FS
 	// Limits bounds geodata reads and cache size. Zero fields use the defaults.
 	Limits GeoLimits
 }
@@ -255,8 +254,8 @@ const maxMissing = 1024
 type fileBatch struct {
 	versions        map[string]*fileVersion
 	opened          map[fileKey]openedFile
-	handles         int
 	requiredPrivate map[string]bool
+	handles         int
 }
 
 func (b *fileBatch) close() {
@@ -268,10 +267,10 @@ func (b *fileBatch) close() {
 }
 
 type view struct {
-	access ExtAccess
 	batch  *fileBatch
 	cfg    GeoFiles
 	cfgGen uint64
+	access ExtAccess
 }
 
 func (g *GeoData) view() view {
@@ -836,20 +835,20 @@ var builtinPrivate = sync.OnceValue(func() *geoIPSet {
 
 // Source is a geodata file that a Matcher was compiled from.
 type Source struct {
-	File string
+	ModTime time.Time
+	File    string
+	Size    int64
 	// Missing reports that compilation could obtain no file metadata,
 	// for example because the file was absent or access was denied.
 	Missing bool
-	Size    int64
-	ModTime time.Time
 }
 
 // source is a file read for a Matcher, with the version read, or nil info
 // when the file could not be opened or statted.
 type source struct {
 	fsys fs.FS
-	key  fileKey
 	info *fileVersion
+	key  fileKey
 	// fallback marks a file whose entry could not be read, for which the
 	// built-in private ranges stand in.
 	fallback bool

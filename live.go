@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -28,26 +27,24 @@ import (
 //
 // The methods are safe for concurrent use.
 type Live struct {
-	compiler Compiler
-
-	mu sync.Mutex // serializes compiles
-	// rules are compiled with Compile, or parsed, when byRule is set, with
-	// CompileRules.
-	rules    []string
-	parsed   []Rule
-	byRule   bool
-	inputLen int
+	cur      atomic.Pointer[Matcher]
 	rejected map[int]error
 	err      error     // of the current Matcher's compile
 	tried    *snapshot // the geodata of a compile that Refresh rejected, for refresh
 	failed   error     // of the last Refresh, which kept the Matcher, or nil
 	tag      any       // of SetTag
-
-	cur atomic.Pointer[Matcher]
+	// rules are compiled with Compile, or parsed, when byRule is set, with
+	// CompileRules.
+	rules    []string
+	parsed   []Rule
+	compiler Compiler
 	// seen is the generation of the compiler's GeoData when the Live last
 	// compiled or checked its files, so that GeoData.RefreshLives skips it
 	// while no file changed.
-	seen atomic.Uint64
+	seen     atomic.Uint64
+	inputLen int
+	mu       sync.Mutex // serializes compiles
+	byRule   bool
 }
 
 // due reports whether the files of l may have changed since it last
@@ -334,7 +331,7 @@ func cloneCause(err error) error {
 	} else if e, ok := errors.AsType[*syntax.Error](err); ok {
 		c := *e
 		d.causes = append(d.causes, &c)
-	} else if e, ok := errors.AsType[syscall.Errno](err); ok {
+	} else if e, ok := errors.AsType[systemError](err); ok {
 		d.causes = append(d.causes, e)
 	}
 	for _, target := range []error{ErrLimit, ErrNoGeoData, ErrCodeNotFound, ErrKindDisabled, ErrPortsDisabled, ErrExtDenied, ErrInvalidRule, ErrGeoData, fs.ErrNotExist, fs.ErrPermission, fs.ErrInvalid, fs.ErrExist, fs.ErrClosed, io.EOF, io.ErrUnexpectedEOF} {
