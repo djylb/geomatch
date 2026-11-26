@@ -47,7 +47,7 @@ type Routed[T any] struct {
 	// Index is the position of the route in Routes, or -1 for the default.
 	Index int
 	// Rule is the first rule of the route that matched.
-	Rule Rule
+	Rule RuleView
 }
 
 // String describes r for logs, as "proxy by geosite:google (route 2)" or

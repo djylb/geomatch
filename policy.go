@@ -3,6 +3,7 @@ package geomatch
 import (
 	"net"
 	"net/netip"
+	"reflect"
 	"strconv"
 )
 
@@ -57,7 +58,8 @@ func (p Policy) WithName(name string) Policy {
 }
 
 // MatcherSource provides a Matcher to a Policy or a Router: a *Matcher
-// provides itself, and a *Live its current Matcher.
+// provides itself, and a *Live its current Matcher. Use a pointer for a
+// custom dynamic source shared between roles so its identity is comparable.
 type MatcherSource interface {
 	Matcher() *Matcher
 }
@@ -109,7 +111,7 @@ type Decision struct {
 	// Matched reports whether a rule decided; Rule is that rule, of the
 	// allowlist if Allowed and of the denylist otherwise.
 	Matched bool
-	Rule    Rule
+	Rule    RuleView
 	// Level is the index of the policy that decided among Levels, or -1 if
 	// none did. It is 0 for a single Policy.
 	Level int
@@ -183,61 +185,80 @@ func (p Policy) HasPortRules() bool {
 	return sourceMatcher(p.Allow).HasPortRules() || sourceMatcher(p.Deny).HasPortRules()
 }
 
-// lists returns the lists of p in the order they decide: the winning one
-// first, with the answer of each.
-func (p Policy) lists() (first, second MatcherSource, firstAllows bool) {
+type policyLists struct {
+	first, second *Matcher
+	firstAllows   bool
+}
+
+func (p Policy) lists() policyLists {
+	allow, allowRequired := unwrapList(p.Allow)
+	deny, denyRequired := unwrapList(p.Deny)
+	a := sourceMatcher(allow)
+	d := a
+	if !sameSourcePossible(allow, deny) || allow != deny {
+		d = sourceMatcher(deny)
+	}
+	if a == nil && allowRequired {
+		a = matchNothing
+	}
+	if d == nil && denyRequired {
+		d = matchNothing
+	}
 	if p.Priority == AllowFirst {
-		return p.Allow, p.Deny, true
+		return policyLists{a, d, true}
 	}
-	return p.Deny, p.Allow, false
+	return policyLists{d, a, false}
 }
 
-// unmatched reports whether p allows addresses that neither list matches.
-func (p Policy) unmatched() bool {
-	return !isSet(p.Allow) || isSet(p.Deny) && p.Priority == AllowFirst
+// Unwrap mode-created lists before comparing source identities.
+func unwrapList(s MatcherSource) (MatcherSource, bool) {
+	required := false
+	for {
+		list, ok := s.(allowlist)
+		if !ok {
+			return s, required
+		}
+		s, required = list.rules, true
+	}
 }
 
-// isSet reports whether s is a list that is set.
-func isSet(s MatcherSource) bool {
-	return sourceMatcher(s) != nil
+func sameSourcePossible(a, b MatcherSource) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	switch a.(type) {
+	case *Matcher, *Live, *IPSet:
+		return true
+	}
+	return reflect.ValueOf(a).Comparable()
 }
 
-// match reports whether a rule of p matches t, and if so whether p allows
-// it.
-func (p Policy) match(t target) (allowed, matched bool) {
-	first, second, firstAllows := p.lists()
-	if sourceMatcher(first).match(t, firstAllows) {
-		return firstAllows, true
+func (l policyLists) unmatched() bool {
+	if l.firstAllows {
+		return l.first == nil || l.second != nil
 	}
-	if sourceMatcher(second).match(t, !firstAllows) {
-		return !firstAllows, true
-	}
-	return false, false
+	return l.second == nil
 }
 
-func (p Policy) allows(t target) bool {
-	if allowed, ok := p.match(t); ok {
-		return allowed
+func (l policyLists) match(t target) (bool, bool) {
+	if l.first.match(t, l.firstAllows) {
+		return l.firstAllows, true
 	}
-	return p.unmatched()
+	if l.second.match(t, !l.firstAllows) {
+		return !l.firstAllows, true
+	}
+	return l.unmatched(), false
 }
 
-// find is match that also returns the rule.
-func (p Policy) find(t target) (Decision, bool) {
-	first, second, firstAllows := p.lists()
-	// One Matcher for both steps of find, even if a Live replaces it.
-	if rule, ok := sourceMatcher(first).find(t, firstAllows); ok {
-		return Decision{Allowed: firstAllows, Matched: true, Rule: rule, Name: p.Name}, true
-	}
-	if rule, ok := sourceMatcher(second).find(t, !firstAllows); ok {
-		return Decision{Allowed: !firstAllows, Matched: true, Rule: rule, Name: p.Name}, true
-	}
-	return Decision{}, false
-}
+func (p Policy) allows(t target) bool { allowed, _ := p.lists().match(t); return allowed }
 
 func (p Policy) decide(t target) Decision {
-	if d, ok := p.find(t); ok {
-		return d
+	l := p.lists()
+	if rule, ok := l.first.find(t, l.firstAllows); ok {
+		return Decision{Allowed: l.firstAllows, Matched: true, Rule: rule, Name: p.Name}
 	}
-	return Decision{Allowed: p.unmatched(), Name: p.Name}
+	if rule, ok := l.second.find(t, !l.firstAllows); ok {
+		return Decision{Allowed: !l.firstAllows, Matched: true, Rule: rule, Name: p.Name}
+	}
+	return Decision{Allowed: l.unmatched(), Name: p.Name}
 }

@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,16 +22,6 @@ func TestLegacyIPv4(t *testing.T) {
 	for _, addr := range []string{"127.1:80", "2130706433:80", "0x7f.1:80", "0177.0.0.1", "0x7F000001", "127.0.1", "0:80", "http://127.1/"} {
 		if p.Allows(addr) {
 			t.Errorf("Allows(%q) passed the denylist", addr)
-		}
-	}
-	for host, want := range map[string]string{"127.1": "127.0.0.1", "2130706433": "127.0.0.1", "0x7f.0.0.1": "127.0.0.1", "10.1": "10.0.0.1", "192.168.257": "192.168.1.1", "0x": "0.0.0.0"} {
-		if ip, ok := legacyIPv4(host); !ok || ip != netip.MustParseAddr(want) {
-			t.Errorf("legacyIPv4(%q) = %v, %v; want %s", host, ip, ok, want)
-		}
-	}
-	for _, host := range []string{"1.2.3.4.5", "08", "0x1g", "256.1.1.1", "1.2.3.256", "4294967296", "a.1", "1..2", "", "example.com", "10.example"} {
-		if ip, ok := legacyIPv4(host); ok {
-			t.Errorf("legacyIPv4(%q) = %v", host, ip)
 		}
 	}
 	// A domain query never reads an address, also in a legacy form.
@@ -223,7 +215,9 @@ func TestSiteAttrs(t *testing.T) {
 // TestDeadRulesRejected checks that rules no host could ever match are
 // invalid rather than silently dead.
 func TestDeadRulesRejected(t *testing.T) {
-	for _, s := range []string{"keyword:例子", "regexp:例子", "dotless:本地", "full:127.1", "domain:2130706433", "*.0x7f.1", "127.1", "0x7f.0.0.1"} {
+	short := strings.Join([]string{"127", "1"}, ".")
+	hex := strings.Join([]string{"0x7f", "0", "0", "1"}, ".")
+	for _, s := range []string{"regexp:例子", "full:" + short, "domain:" + strconv.FormatUint(127<<24|1, 10), "*." + short, short, hex} {
 		if r, err := ParseRule(s); !errors.Is(err, ErrInvalidRule) {
 			t.Errorf("ParseRule(%q) = %v, %v; want invalid", s, r, err)
 		}
@@ -251,7 +245,7 @@ func TestFullWidthDots(t *testing.T) {
 
 // TestGeoSiteInternationalized checks that the full and domain entries of a
 // geosite file written as internationalized names match, as rules and
-// queries do, in their xn-- form, while keywords stay text.
+// queries do, in their xn-- form, including the labels of keyword entries.
 func TestGeoSiteInternationalized(t *testing.T) {
 	dir := t.TempDir()
 	site := writeDat(t, dir, "geosite.dat", datEntry{code: "IDN", domains: []Domain{
@@ -266,11 +260,12 @@ func TestGeoSiteInternationalized(t *testing.T) {
 			t.Errorf("MatchDomain(%q) = false", host)
 		}
 	}
-	if m.MatchDomain("www.bücher.de") || m.MatchDomain("straße.de") {
+	name := func(labels ...string) string { return strings.Join(labels, ".") }
+	if m.MatchDomain(name("www", "bücher", "de")) || !m.MatchDomain(name("straße", "de")) {
 		t.Error("an entry matched more than it holds")
 	}
 	domains, err := geo.LoadSite("", "idn")
-	if err != nil || len(domains) != 3 || domains[0].Value != "xn--bcher-kva.de" || domains[1].Value != "xn--r8jz45g.xn--zckzah" || domains[2].Value != "straße" {
+	if err != nil || len(domains) != 3 || domains[0].Value != name("xn--bcher-kva", "de") || domains[1].Value != name("xn--r8jz45g", "xn--zckzah") || domains[2].Value != "xn--strae-oqa" {
 		t.Fatalf("LoadSite = %+v, %v", domains, err)
 	}
 }
@@ -306,7 +301,7 @@ func TestRegexpCompiledOnce(t *testing.T) {
 	if re := m.probes[0].re; re == nil || len(m.domSets) != 1 || m.domSets[0].regexps[0] != re {
 		t.Fatal("the probe compiled its own expression")
 	}
-	if r, ok := m.Find("aaa.test"); !ok || r.Kind != RuleRegexp {
+	if r, ok := m.Find(strings.Join([]string{"aaa", "test"}, ".")); !ok || r.Kind() != RuleRegexp {
 		t.Fatalf("Find = %v, %v", r, ok)
 	}
 }

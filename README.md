@@ -82,9 +82,10 @@ rules allows a host by where it resolves. `HostOf` extracts the host that
 `Match` uses from an address or URL, ending it at a backslash as browsers do.
 Names are matched in their ASCII form, as TLS, DNS and geosite files hold
 them: internationalized names in queries, in the domains of `full:`, `domain:`
-and `*` rules, and in the full and domain entries of geosite files, are
-converted to their `xn--` form, with full-width dots read as dots; `keyword:`,
-`regexp:` and `dotless:` rules are text that must be ASCII. A host in the
+and `*` rules, and in the corresponding geosite entries and keyword labels, are
+converted to their `xn--` form, with full-width dots read as dots. Keywords
+preserve leading and trailing dots.
+Text `regexp:` patterns must be ASCII. A host in the
 legacy forms of IPv4 that system resolvers accept, such as `127.1`,
 `2130706433` or `0x7f.0.0.1`, is matched as the address it stands for, so that
 a denylist of addresses cannot be passed by spelling one differently.
@@ -118,6 +119,13 @@ if d := denylist.DecideNetAddr(conn.RemoteAddr()); !d.Allowed {
 `*IPSet`, a set of prefixes that changes while it is used, such as the
 addresses that clients register at run time, or a type of your own whose
 `Matcher` method returns the current rules.
+
+`Find` returns a `RuleView`. Use `String()` for the canonical spelling or
+`Copy()` for an editable `Rule`. `Decision.Rule` and `Routed.Rule` use the same
+view. JSON for a matched decision or route keeps the canonical rule string.
+Decode saved records directly into `Decision` or `Routed[T]` with
+`json.Unmarshal`. Decoding uses the default rule parser, including its length
+limit and plain-domain kind.
 
 `HasIPRules` and `HasDomainRules`, on a `Policy`, `Levels` or `Matcher`,
 tell whether rules of that kind exist, so that a program resolves a host's
@@ -251,8 +259,11 @@ that did not change. `Matcher.Stale` reports when a file it was compiled
 from changed or appeared, and `Matcher.Sources` lists those files.
 `GeoData.SetFiles` changes the files while the program runs, such as when
 configuration is reloaded; Matchers of the old files then report `Stale`.
-`GeoData.Check` looks at every file it has read and returns a generation
-that grows when one changed. `GeoData.LoadIP`, `LoadSite`, `IPCodes`,
+`GeoData.Check` checks the currently tracked files and returns their generation.
+`GeoLimits.MaxFiles` bounds the tracked indexes. Eviction advances the
+generation and stops tracking that file until it is indexed again. A bounded
+set of failed opens is also checked for recovery. `GeoData.LoadIP`, `LoadSite`,
+`IPCodes`,
 `SiteCodes` and `SiteAttrs` read the files directly, for example to list the
 categories and attributes a geosite file offers; they name files as `ext:`
 rules do.
@@ -375,6 +386,8 @@ ports     = item *("," item)
 item      = port | port "-" port            ; decimal 0–65535
 ```
 
+Explicit port ranges are preserved for text and JSON round trips, including when
+checking `NoPorts`.
 Ports are sorted and merged, `0-65535` is no port condition but in `*:`, a
 range that is one CIDR prefix is written as it, and `String` writes IPv6
 with ports in brackets. A URL rule takes its written port only. `keyword:`
@@ -392,8 +405,9 @@ now match their port only.
 ### Restricting rules
 
 A `Compiler` can restrict the rules it accepts, for example for rules that
-untrusted users write. The zero `Compiler` accepts every rule, without
-limits. Common settings:
+untrusted users write. The zero `Compiler` accepts all rule kinds and limits
+input to one million lines
+and 64 KiB per trimmed rule. Common settings:
 
 ```go
 // Rules about client addresses: domain rules could never match them, and
@@ -419,7 +433,19 @@ the [rules table](#rules); `KindsOf` builds others. Restricted rules are
 invalid: `ParseRules` rejects them as `Compile` does, so validating
 configuration catches them. Every skipped rule's error is an
 `ErrInvalidRule`, a fault of the rule, or an `ErrGeoData`, a fault of the
-geodata at hand, such as a missing file; `RuleErrors.Filter` picks either.
+geodata at hand, such as a missing file; `RuleErrors.Filter` picks either. Both
+resource classes also report `ErrLimit` when a budget is exceeded.
+`ParseRules` and `Normalize` preserve the distinction between a missing list and
+an explicitly empty one, including when every input line is skipped. `NoKinds`
+disables all kinds. Unknown numeric modes deny every address.
+
+`Limits.MaxLines` bounds input lines, and `MaxRules` counts successful parses in
+`ParseRules` and successful compilations in `Compile` and `CompileRules`.
+`GeoFiles.Limits` bounds file, record and index bytes and the number of cached
+files. With `ExtLocal`, OS opens stay inside the configured directory. A custom
+file system must enforce its own directory boundary. On js/wasm, supply a
+confined file system for local external rules.
+
 A rule of a kind left out fails with a `*KindError`, which holds the kind
 read and the kinds allowed, and says so: `keyword rules are not allowed here
 (allowed: ip, geoip)`.
@@ -511,6 +537,6 @@ IPv6 addresses match as IPv4. `regexp:` matches regardless of case,
 not be empty. Domains of `full:`, `domain:` and `*` rules may be written as
 internationalized names, which are converted to their `xn--` form; rules that
 no host could match are invalid rather than silently dead: non-ASCII
-`keyword:`, `regexp:` and `dotless:` text, and domains that are IPv4
+`regexp:` text, and domains that are IPv4
 addresses in a legacy form, such as `127.1`, which queries read as
 addresses.

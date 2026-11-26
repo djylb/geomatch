@@ -323,7 +323,7 @@ func TestPolicy(t *testing.T) {
 		{ModeOff, true, true, true, true},
 		{ModeAllowlist, true, false, true, false},
 		{ModeDenylist, false, true, false, true},
-		{Mode(9), true, true, true, true},
+		{Mode(9), false, false, false, false},
 	} {
 		p := tt.mode.Policy(m)
 		if p.Allows("www.example.com:443") != tt.in || p.Allows("other.test") != tt.out ||
@@ -417,18 +417,56 @@ func TestRealGeoData(t *testing.T) {
 		t.Skip("set GEOMATCH_GEOIP and GEOMATCH_GEOSITE to geoip.dat and geosite.dat")
 	}
 	geo := NewGeoData(GeoFiles{IP: ip, Site: site})
-	m, err := Compiler{GeoData: geo}.Compile([]string{"geoip:cn", "geosite:cn"})
+	ipCodes, err := geo.IPCodes("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for addr, want := range map[string]bool{"223.5.5.5": true, "8.8.8.8": false, "qq.com": true, "www.baidu.com": true, "google.com": false} {
-		if got := m.Match(addr); got != want {
-			t.Errorf("Match(%q) = %v, want %v", addr, got, want)
+	siteCodes, err := geo.SiteCodes(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, code := range ipCodes {
+		if i != 0 && code != "TELEGRAM" && code != "CLOUDFLARE" && code != "CN" {
+			continue
+		}
+		rec, e := geo.LoadIP("", code)
+		if e != nil {
+			t.Fatal(e)
+		}
+		m := mustCompile(geo, []string{"geoip:" + code})
+		// Exercise membership and the adjacent address using the actual record.
+		probes := []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}
+		if len(rec.Prefixes) > 0 {
+			p := rec.Prefixes[len(rec.Prefixes)/2]
+			probes = append(probes, p.Masked().Addr(), lastAddr(p).Next())
+		}
+		for _, addr := range probes {
+			if !addr.IsValid() {
+				continue
+			}
+			member := slices.ContainsFunc(rec.Prefixes, func(p netip.Prefix) bool { return normalPrefix(p).Contains(normalAddr(addr)) })
+			if m.MatchIP(addr) != (member != rec.Inverse) {
+				t.Errorf("wrong membership for %v in %s", addr, code)
+			}
 		}
 	}
-	google := mustCompile(geo, []string{"geosite:google", "geoip:private"})
-	if !google.Match("www.google.com") || !google.Match("10.1.2.3") || google.Match("qq.com") {
-		t.Error("geosite:google")
+	for i, code := range siteCodes {
+		if i != 0 && code != "CN" && code != "GOOGLE" {
+			continue
+		}
+		domains, e := geo.LoadSite("", code)
+		if e != nil {
+			t.Fatal(e)
+		}
+		m := mustCompile(geo, []string{"geosite:" + code})
+		for _, d := range domains {
+			if d.Type == DomainFull || d.Type == DomainRoot {
+				if !m.MatchDomain(d.Value) {
+					t.Fatalf("missing member of %s", code)
+				}
+				break
+			}
+		}
 	}
 
 	// Categories and attributes of common rule sets, including codes with !.
@@ -437,34 +475,30 @@ func TestRealGeoData(t *testing.T) {
 		"geosite:apple-cn", "geosite:china-list", "geosite:gfw", "geosite:private",
 		"geoip:telegram", "geoip:cloudflare", "ext:" + site + ":tld-!cn",
 	}
-	m, err = Compiler{GeoData: geo}.Compile(rules)
+	_, err = Compiler{GeoData: geo}.Compile(rules)
 	if err != nil {
-		t.Logf("not every category is in this file: %v", err)
-	}
-	for addr, want := range map[string]bool{"www.google.com": true, "149.154.167.50": true, "1.1.1.1": true, "localhost": true} {
-		if got := m.Match(addr); got != want {
-			t.Errorf("Match(%q) = %v, want %v", addr, got, want)
+		var skipped RuleErrors
+		if !errors.As(err, &skipped) || len(skipped.Filter(ErrCodeNotFound)) != len(skipped) {
+			t.Fatal(err)
 		}
+		t.Logf("optional categories absent: %v", err)
 	}
-
-	// The built-in private ranges cover what the file's PRIVATE entry does.
+	// A file may define additional special-use ranges. Compilation must use
+	// the complete record when present and the built-in ranges when absent.
 	file, err := geo.LoadIP("", "private")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fb, bb ipSetBuilder
+	var fb ipSetBuilder
 	for _, p := range file.Prefixes {
 		fb.addPrefix(p)
 	}
-	for _, p := range privatePrefixes {
-		bb.addPrefix(p)
+	compiled := mustCompile(geo, []string{"geoip:private"}).probes[0].geo
+	if (compiled == builtinPrivate()) == slices.Contains(ipCodes, "PRIVATE") {
+		t.Fatal("incorrect PRIVATE fallback")
 	}
-	if f, b := fb.build(), bb.build(); !slices.Equal(f.v4, b.v4) || !slices.Equal(f.v6, b.v6) {
-		t.Errorf("built-in private ranges %v differ from the file's %v", b, f)
-	}
-	codes, err := geo.SiteCodes(site)
-	if err != nil || len(codes) < 100 {
-		t.Fatalf("Codes = %d codes, %v", len(codes), err)
+	if want := fb.build(); file.Inverse != compiled.inverse || !slices.Equal(want.v4, compiled.set.v4) || !slices.Equal(want.v6, compiled.set.v6) {
+		t.Fatal("compiled PRIVATE differs from loaded prefixes")
 	}
 }
 

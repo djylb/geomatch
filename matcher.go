@@ -1,12 +1,11 @@
 package geomatch
 
 import (
+	"iter"
 	"net"
 	"net/netip"
-	"regexp"
 	"slices"
 	"strings"
-	"sync"
 )
 
 // Matcher matches IP addresses and domain names against compiled rules. It
@@ -41,7 +40,6 @@ type Matcher struct {
 	portRules int
 
 	probes  []probe       // one per compiled rule, in order, for Find
-	once    sync.Once     // builds explain
 	anyAddr bool          // of a Matcher of ports: a port rule matches every address
 	explain *explainIndex // finds the first rule that matches, for Find
 
@@ -88,33 +86,32 @@ func (m *Matcher) MatchHostIP(host string, ip netip.Addr) bool {
 
 // Find returns the first rule, in the order given to Compile, that addr
 // matches as Match reads it, for example to log why a Policy allowed or
-// denied it, or to choose a route by rule. It costs as much as Match when
-// nothing matches; otherwise it tests the rules one by one.
-func (m *Matcher) Find(addr string) (Rule, bool) { return m.find(addrTarget(addr), false) }
+// denied it, or to choose a route by rule. It uses the explanation index built during compilation.
+func (m *Matcher) Find(addr string) (RuleView, bool) { return m.find(addrTarget(addr), false) }
 
 // FindIP is Find for an IP address, as MatchIP reads it.
-func (m *Matcher) FindIP(ip netip.Addr) (Rule, bool) { return m.find(ipTarget(ip), false) }
+func (m *Matcher) FindIP(ip netip.Addr) (RuleView, bool) { return m.find(ipTarget(ip), false) }
 
 // FindAddrPort is Find for an address and port, as MatchAddrPort reads them.
-func (m *Matcher) FindAddrPort(ap netip.AddrPort) (Rule, bool) {
+func (m *Matcher) FindAddrPort(ap netip.AddrPort) (RuleView, bool) {
 	return m.find(addrPortTarget(ap), false)
 }
 
 // FindDomain is Find for a domain name, as MatchDomain reads it.
-func (m *Matcher) FindDomain(host string) (Rule, bool) { return m.find(domainTarget(host), false) }
+func (m *Matcher) FindDomain(host string) (RuleView, bool) { return m.find(domainTarget(host), false) }
 
 // FindDomainPort is Find for a domain name and port, as MatchDomainPort
 // reads them.
-func (m *Matcher) FindDomainPort(host string, port uint16) (Rule, bool) {
+func (m *Matcher) FindDomainPort(host string, port uint16) (RuleView, bool) {
 	return m.find(domainPortTarget(host, port), false)
 }
 
 // FindNetAddr is Find for a net.Addr, as MatchNetAddr reads it.
-func (m *Matcher) FindNetAddr(a net.Addr) (Rule, bool) { return m.find(netAddrTarget(a), false) }
+func (m *Matcher) FindNetAddr(a net.Addr) (RuleView, bool) { return m.find(netAddrTarget(a), false) }
 
 // FindHostIP is Find for a domain name and its IP address, as MatchHostIP
 // reads them.
-func (m *Matcher) FindHostIP(host string, ip netip.Addr) (Rule, bool) {
+func (m *Matcher) FindHostIP(host string, ip netip.Addr) (RuleView, bool) {
 	return m.find(hostIPTarget(host, ip), false)
 }
 
@@ -154,11 +151,11 @@ func (s *snapshot) stale(checked bool) bool {
 	if checked {
 		unknown = nil
 		for _, src := range s.sources {
-			f, ok := g.files[src.name]
+			info, ok := g.tracked[src.key]
 			switch {
 			case !ok || src.info == nil:
 				unknown = append(unknown, src)
-			case !sameVersion(f.info, src.info):
+			case !sameVersion(info, src.info):
 				g.mu.Unlock()
 				return true
 			}
@@ -168,10 +165,17 @@ func (s *snapshot) stale(checked bool) bool {
 	return slices.ContainsFunc(unknown, source.changed)
 }
 
-// missing reports whether a geodata file of s did not exist, or could not be
-// read for the built-in private ranges.
-func (s *snapshot) missing() bool {
-	return slices.ContainsFunc(s.sources, func(src source) bool { return src.info == nil || src.fallback })
+// untracked reports whether Check lacks a matching version for a source.
+func (s *snapshot) untracked() bool {
+	if s.geo == nil {
+		return false
+	}
+	s.geo.mu.Lock()
+	defer s.geo.mu.Unlock()
+	return slices.ContainsFunc(s.sources, func(src source) bool {
+		info := s.geo.tracked[src.key]
+		return src.info == nil || src.fallback || info == nil || !sameVersion(src.info, info)
+	})
 }
 
 // Sources returns the geodata files that m was compiled from, in the order
@@ -273,45 +277,91 @@ func (m *Matcher) matchDomain(host string) bool {
 	return false
 }
 
-func (m *Matcher) find(t target, allow bool) (Rule, bool) {
+func (m *Matcher) find(t target, allow bool) (RuleView, bool) {
 	if !m.match(t, allow) {
-		return Rule{}, false
+		return RuleView{}, false
 	}
-	m.once.Do(m.buildExplain)
+
 	port := int32(portNone)
 	if m.ports != nil {
 		port = t.portOf()
 	}
 	if i := m.explain.firstFor(m.probes, t, port, allow); i >= 0 {
-		return m.probes[i].found(), true
+		return RuleView{&m.probes[i].rule}, true
 	}
-	return Rule{}, false
+	return RuleView{}, false
 }
 
 // probe tests one compiled rule on its own, for Find.
 type probe struct {
-	rule Rule
-	geo  *geoIPSet      // the compiled geoip entry of a geo rule
-	site *domainSet     // the compiled geosite entry of a geo rule
-	re   *regexp.Regexp // of a regexp: rule, shared with its domainSet
-	// ports are the rule's ports, which Find shares with callers in
-	// rule.Ports, so that a caller that changes those does not change
-	// what the rule matches.
+	rule  Rule
+	geo   *geoIPSet   // the compiled geoip entry of a geo rule
+	site  *domainSet  // the compiled geosite entry of a geo rule
+	re    *hostRegexp // of a regexp: rule, shared with its domainSet
 	ports []PortRange
 }
 
-// buildExplain builds the index of the rules, which only Find needs.
-func (m *Matcher) buildExplain() {
-	m.explain = newExplainIndex(m.probes)
+// RuleView refers to an immutable compiled rule. A retained view keeps the compiled probes and their geodata alive.
+// Use Copy or String to keep one rule independently.
+type RuleView struct{ rule *Rule }
+
+// Kind reports the kind of the matched rule, or zero for the empty view.
+func (v RuleView) Kind() RuleKind {
+	if v.rule == nil {
+		return 0
+	}
+	return v.rule.Kind
 }
 
-// found returns the rule for Find, with its own Attrs, and Ports shared,
-// so that Find does not allocate for them: the probe matches by ports, its
-// own copy.
-func (p *probe) found() Rule {
-	r := p.rule
-	r.Attrs = slices.Clone(r.Attrs)
-	return r
+// Attrs iterates the lowercase, sorted attribute names.
+func (v RuleView) Attrs() iter.Seq[string] {
+	if v.rule == nil {
+		return slices.Values([]string(nil))
+	}
+	return slices.Values(v.rule.Attrs)
+}
+
+// Ports iterates the sorted port ranges.
+func (v RuleView) Ports() iter.Seq[PortRange] {
+	if v.rule == nil {
+		return slices.Values([]PortRange(nil))
+	}
+	return slices.Values(v.rule.Ports)
+}
+
+// MarshalText writes the same text as the compiled rule.
+func (v RuleView) MarshalText() ([]byte, error) {
+	if v.rule == nil {
+		return nil, ErrInvalidRule
+	}
+	return []byte(v.rule.String()), nil
+}
+
+// UnmarshalText replaces the view with an independently parsed rule.
+// Other views of the same matched rule keep their original value.
+func (v *RuleView) UnmarshalText(text []byte) error {
+	var r Rule
+	if err := r.UnmarshalText(text); err != nil {
+		return err
+	}
+	v.rule = &r
+	return nil
+}
+
+// Copy returns an independent copy of the rule.
+func (v RuleView) Copy() Rule {
+	if v.rule == nil {
+		return Rule{}
+	}
+	return v.rule.clone()
+}
+
+// String returns the canonical spelling.
+func (v RuleView) String() string {
+	if v.rule == nil {
+		return ""
+	}
+	return v.rule.String()
 }
 
 // match reports whether the rule matches t as Matcher.Match does.
@@ -346,11 +396,11 @@ func (p *probe) matchHost(host string) bool {
 	case RuleFull, RuleDomain, RuleSubdomain:
 		return matchName(host, r.Value, nameFlags(r.Kind))
 	case RuleKeyword:
-		return strings.Contains(host, r.Value)
+		return containsFold(host, r.Value)
 	case RuleRegexp:
 		return p.re != nil && p.re.MatchString(host)
 	case RuleDotless:
-		return !strings.Contains(host, ".") && strings.Contains(host, r.Value)
+		return !strings.Contains(host, ".") && containsFold(host, r.Value)
 	case RuleGeoSite, RuleExt:
 		return p.site != nil && p.site.match(host)
 	case RulePort:

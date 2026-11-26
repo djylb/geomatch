@@ -3,9 +3,14 @@ package geomatch
 import (
 	"context"
 	"errors"
+	"io"
+	"io/fs"
+	"regexp/syntax"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -28,13 +33,15 @@ type Live struct {
 	mu sync.Mutex // serializes compiles
 	// rules are compiled with Compile, or parsed, when byRule is set, with
 	// CompileRules.
-	rules  []string
-	parsed []Rule
-	byRule bool
-	err    error     // of the current Matcher's compile
-	tried  *snapshot // the geodata of a compile that Refresh rejected, for refresh
-	failed error     // of the last Refresh, which kept the Matcher, or nil
-	tag    any       // of SetTag
+	rules    []string
+	parsed   []Rule
+	byRule   bool
+	inputLen int
+	rejected map[int]error
+	err      error     // of the current Matcher's compile
+	tried    *snapshot // the geodata of a compile that Refresh rejected, for refresh
+	failed   error     // of the last Refresh, which kept the Matcher, or nil
+	tag      any       // of SetTag
 
 	cur atomic.Pointer[Matcher]
 	// seen is the generation of the compiler's GeoData when the Live last
@@ -52,20 +59,24 @@ func (l *Live) due(gen uint64) bool {
 // NewLive compiles rules with c, as c.Compile does: the error lists the
 // rules skipped, and the Live holds the others.
 func NewLive(c Compiler, rules []string) (*Live, error) {
-	return newLive(&Live{compiler: c, rules: slices.Clone(rules)})
+	l := &Live{compiler: c}
+	l.setText(rules)
+	return newLive(l)
 }
 
 // NewLiveRules is NewLive for parsed or built rules, which it compiles as
 // c.CompileRules does.
 func NewLiveRules(c Compiler, rules []Rule) (*Live, error) {
-	return newLive(&Live{compiler: c, parsed: cloneRules(rules), byRule: true})
+	l := &Live{compiler: c}
+	l.setParsed(rules)
+	return newLive(l)
 }
 
 func newLive(l *Live) (*Live, error) {
 	gen := l.generation()
-	m, err := l.compile()
+	m, err := l.compile(nil)
 	l.cur.Store(m)
-	l.err = err
+	l.err = cloneReport(err)
 	l.seen.Store(l.seenAfter(gen))
 	if g := l.compiler.GeoData; g != nil {
 		g.addLive(l)
@@ -74,11 +85,17 @@ func newLive(l *Live) (*Live, error) {
 }
 
 // compile compiles the rules of l.
-func (l *Live) compile() (*Matcher, error) {
-	if l.byRule {
-		return l.compiler.CompileRules(l.parsed)
-	}
-	return l.compiler.Compile(l.rules)
+func (l *Live) compile(requiredPrivate map[string]bool) (*Matcher, error) {
+	return l.compiler.compile(l.inputLen, func(rd *ruleReader, i int) (string, Rule, error) {
+		if err := l.rejected[i]; err != nil {
+			return "", Rule{}, err
+		}
+		if l.byRule {
+			return rd.structured(l.parsed[i])
+		}
+		r, err := rd.read(l.rules[i])
+		return l.rules[i], r, err
+	}, l.byRule, requiredPrivate)
 }
 
 // generation returns the generation of the compiler's GeoData.
@@ -94,19 +111,47 @@ const unseen = ^uint64(0)
 // was missing, since GeoData.Check may not watch such files, so that
 // RefreshLives refreshes the Live every time, as Refresh would see the fix.
 func (l *Live) seenAfter(gen uint64) uint64 {
-	if l.tried != nil || errors.Is(l.err, ErrGeoData) || l.cur.Load().missing() {
+	if l.tried != nil || errors.Is(l.err, ErrGeoData) || l.Matcher().untracked() {
 		return unseen
 	}
 	return gen
 }
 
-// cloneRules copies rules with their attributes.
-func cloneRules(rules []Rule) []Rule {
-	out := slices.Clone(rules)
-	for i := range out {
-		out[i].Attrs = slices.Clone(out[i].Attrs)
+// Retain only the bounded input prefix. Oversized entries keep their error
+// and original position so that a refresh reports them again.
+func (l *Live) setText(rules []string) {
+	l.parsed, l.rejected, l.byRule, l.inputLen = nil, nil, false, len(rules)
+	n, _ := l.compiler.inputCount(len(rules))
+	l.rules = slices.Clone(rules[:n])
+	for i, s := range l.rules {
+		s = trimRule(s)
+		if len(s) > l.compiler.Limits.ruleLen() {
+			if !isComment(s) {
+				l.reject(i, errRuleLimit)
+			}
+			s = ""
+		}
+		l.rules[i] = strings.Clone(s)
 	}
-	return out
+}
+func (l *Live) setParsed(rules []Rule) {
+	l.rules, l.rejected, l.byRule, l.inputLen = nil, nil, true, len(rules)
+	n, _ := l.compiler.inputCount(len(rules))
+	l.parsed = make([]Rule, n)
+	rd := l.compiler.reader(view{})
+	for i, r := range rules[:n] {
+		if _, err := rd.spelling(r); err != nil {
+			l.reject(i, err)
+			continue
+		}
+		l.parsed[i] = r.clone()
+	}
+}
+func (l *Live) reject(i int, err error) {
+	if l.rejected == nil {
+		l.rejected = make(map[int]error)
+	}
+	l.rejected[i] = err
 }
 
 // Matcher returns the current Matcher, for queries, such as
@@ -118,7 +163,10 @@ func (l *Live) Matcher() *Matcher {
 	if l == nil {
 		return nil
 	}
-	return l.cur.Load()
+	if m := l.cur.Load(); m != nil {
+		return m
+	}
+	return matchNothing
 }
 
 // Err returns the error of the compile that gave the current Matcher: the
@@ -126,11 +174,12 @@ func (l *Live) Matcher() *Matcher {
 func (l *Live) Err() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.err
+	return cloneReport(l.err)
 }
 
 // Rules returns the rules that the Live compiles; rules given as Rule values
-// in the spelling of Rule.String.
+// in the spelling of Rule.String. Text is trimmed. The slice ends at MaxLines,
+// and entries exceeding the size budget have empty spellings.
 func (l *Live) Rules() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -155,27 +204,25 @@ func (l *Live) Rules() []string {
 // in the number of rules, and a cache of parsed rules would hold a second
 // copy of every rule to save it.
 func (l *Live) Update(rules []string) error {
-	rules = slices.Clone(rules)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.rules, l.parsed, l.byRule = rules, nil, false
+	l.setText(rules)
 	return l.recompileLocked()
 }
 
 // UpdateRules is Update for parsed or built rules, which it compiles as
 // Compiler.CompileRules does.
 func (l *Live) UpdateRules(rules []Rule) error {
-	rules = cloneRules(rules)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.rules, l.parsed, l.byRule = nil, rules, true
+	l.setParsed(rules)
 	return l.recompileLocked()
 }
 
 func (l *Live) recompileLocked() error {
 	gen := l.generation()
-	m, err := l.compile()
-	l.err, l.tried, l.failed = err, nil, nil
+	m, err := l.compile(nil)
+	l.err, l.tried, l.failed = cloneReport(err), nil, nil
 	l.cur.Store(m)
 	l.seen.Store(l.seenAfter(gen))
 	return err
@@ -201,20 +248,29 @@ func (l *Live) refresh(checked bool) (bool, error) {
 	// The generation before the check: a change after it grows it again.
 	gen := l.generation()
 	defer func() { l.seen.Store(l.seenAfter(gen)) }()
-	check := &l.cur.Load().snapshot
+	check := &l.Matcher().snapshot
 	if l.tried != nil {
 		check = l.tried
 	}
 	if !check.stale(checked) {
 		return false, nil
 	}
-	m, err := l.compile()
+	var requiredPrivate map[string]bool
+	for _, p := range l.Matcher().probes {
+		if p.geo != nil && isPrivate(p.rule.Code) && p.geo != builtinPrivate() {
+			if requiredPrivate == nil {
+				requiredPrivate = make(map[string]bool)
+			}
+			requiredPrivate[p.rule.File] = true
+		}
+	}
+	m, err := l.compile(requiredPrivate)
 	if newGeoFailure(err, l.err) {
 		tried := m.snapshot // not the Matcher, which holds the rules
-		l.tried, l.failed = &tried, err
+		l.tried, l.failed = &tried, cloneReport(err)
 		return false, err
 	}
-	l.err, l.tried, l.failed = err, nil, nil
+	l.err, l.tried, l.failed = cloneReport(err), nil, nil
 	l.cur.Store(m)
 	return true, err
 }
@@ -227,7 +283,7 @@ func (l *Live) refresh(checked bool) (bool, error) {
 func (l *Live) RefreshErr() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.failed
+	return cloneReport(l.failed)
 }
 
 // SetTag attaches v to the Live, such as the user or the list it holds the
@@ -246,16 +302,67 @@ func (l *Live) Tag() any {
 	return l.tag
 }
 
-// newGeoFailure reports whether err has a geodata failure of a rule that
-// did not fail in prev.
-func newGeoFailure(err, prev error) bool {
-	var errs, before RuleErrors
+// cloneReport separates mutable error entries from the report held by Live.
+func cloneReport(err error) error {
+	var errs RuleErrors
 	if !errors.As(err, &errs) {
-		return false
+		return err
 	}
-	errors.As(prev, &before)
-	for _, e := range errs.Filter(ErrGeoData) {
-		if !slices.ContainsFunc(before, func(b *RuleError) bool { return b.Index == e.Index }) {
+	out := make(RuleErrors, len(errs))
+	for i, e := range errs {
+		c := *e
+		c.Err = cloneCause(e.Err)
+		out[i] = &c
+	}
+	return out
+}
+
+// Clone diagnostics crossing the Live boundary. Unknown filesystem errors
+// retain their message and documented classifications.
+func cloneCause(err error) error {
+	d := &diagnosticError{msg: err.Error()}
+	if e, ok := errors.AsType[*fs.PathError](err); ok {
+		c := *e
+		c.Err = cloneCause(e.Err)
+		d.causes = append(d.causes, &c)
+	} else if e, ok := errors.AsType[*KindError](err); ok {
+		c := *e
+		d.causes = append(d.causes, &c)
+	} else if e, ok := errors.AsType[*SyntaxError](err); ok {
+		c := *e
+		d.causes = append(d.causes, &c)
+	} else if e, ok := errors.AsType[*syntax.Error](err); ok {
+		c := *e
+		d.causes = append(d.causes, &c)
+	} else if e, ok := errors.AsType[syscall.Errno](err); ok {
+		d.causes = append(d.causes, e)
+	}
+	for _, target := range []error{ErrLimit, ErrNoGeoData, ErrCodeNotFound, ErrKindDisabled, ErrPortsDisabled, ErrExtDenied, ErrInvalidRule, ErrGeoData, fs.ErrNotExist, fs.ErrPermission, fs.ErrInvalid, fs.ErrExist, fs.ErrClosed, io.EOF, io.ErrUnexpectedEOF} {
+		if errors.Is(err, target) {
+			d.causes = append(d.causes, target)
+		}
+	}
+	return d
+}
+
+type diagnosticError struct {
+	msg    string
+	causes []error
+}
+
+func (e *diagnosticError) Error() string   { return e.msg }
+func (e *diagnosticError) Unwrap() []error { return e.causes }
+
+// Refresh compares the skipped input positions in two ordered reports.
+// A previously skipped rule can change error class without losing a rule.
+func newGeoFailure(err, previous error) bool {
+	old, _ := errors.AsType[RuleErrors](previous)
+	current, _ := errors.AsType[RuleErrors](err)
+	for _, e := range current {
+		for len(old) > 0 && old[0].Index < e.Index {
+			old = old[1:]
+		}
+		if (len(old) == 0 || old[0].Index != e.Index) && errors.Is(e, errFileDependency) {
 			return true
 		}
 	}

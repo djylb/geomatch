@@ -2,11 +2,10 @@ package geomatch
 
 import (
 	"cmp"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/bits"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -94,20 +93,35 @@ func parsePortNumber(s string, off int) (uint16, error) {
 	if t == "" {
 		return 0, syntaxErr(off, "empty port")
 	}
+	v, bad := decimalPort(t)
+	switch {
+	case bad == -1:
+		return v, nil
+	case bad == len(t):
+		return 0, syntaxErr(off, "port %s out of range", t)
+	default:
+		return 0, syntaxErr(off+bad, "invalid port %q", t)
+	}
+}
+
+// decimalPort returns -1 on success, or the bad digit offset (length on overflow).
+func decimalPort(s string) (uint16, int) {
 	v := 0
-	for i := range len(t) {
-		if t[i] < '0' || t[i] > '9' {
-			return 0, syntaxErr(off+i, "invalid port %q", t)
+	for i := range len(s) {
+		d := s[i] - '0'
+		if d > 9 {
+			return 0, i
 		}
-		if v = v*10 + int(t[i]-'0'); v > 65535 {
-			return 0, syntaxErr(off, "port %s out of range", t)
+		v = v*10 + int(d)
+		if v > 65535 {
+			return 0, len(s)
 		}
 	}
-	return uint16(v), nil
+	return uint16(v), -1
 }
 
 // normalPorts sorts and merges ports, overlapping and adjacent ranges
-// alike. Every port is no condition: it returns nil.
+// alike. The caller applies the full range after checking port restrictions.
 func normalPorts(ports []PortRange) []PortRange {
 	if len(ports) == 0 {
 		return nil
@@ -123,15 +137,12 @@ func normalPorts(ports []PortRange) []PortRange {
 		}
 		out = append(out, r)
 	}
-	if len(out) == 1 && out[0] == (PortRange{0, 65535}) {
-		return nil
-	}
 	return slices.Clip(out)
 }
 
 // allPorts are the ports of a port rule of every port, which keeps them, so
 // that it matches only queries with a port, as other port rules do.
-var allPorts = []PortRange{{0, 65535}}
+func allPorts() []PortRange { return []PortRange{{0, 65535}} }
 
 // portsHold reports whether ports allow port, a query port as target.portOf
 // returns it. Without a port, allow tells: an allowlist is satisfied and
@@ -201,29 +212,28 @@ func portField(scheme, port string) int32 {
 	if port[0] != ':' {
 		return -1 // text after ] that is no port
 	}
-	v := int32(0)
-	for i := 1; i < len(port); i++ {
-		if port[i] < '0' || port[i] > '9' {
-			return -1
-		}
-		if v = v*10 + int32(port[i]-'0'); v > 65535 {
-			return -1
-		}
+	v, bad := decimalPort(port[1:])
+	if bad != -1 {
+		return -1
 	}
-	return v + 1
+	return int32(v) + 1
 }
 
-// portText finds the port of addr as hostPortOf does: the text after the
-// host, as ":443", at byte off of addr, or "" for none; scheme is the
-// scheme of a URL. Rules read it to know where their ports are.
-func portText(addr string) (scheme, port string, off int) {
+type authority struct {
+	host, scheme, port string
+	offset             int
+	url, bracket       bool
+}
+
+func scanAuthority(addr string) authority {
+	var a authority
 	s := strings.TrimLeftFunc(addr, unicode.IsSpace)
-	off = len(addr) - len(s)
+	off := len(addr) - len(s)
 	s = strings.TrimRightFunc(s, unicode.IsSpace)
 	if i := strings.Index(s, "://"); i >= 0 && !strings.ContainsAny(s[:i], "/?#\\") {
-		scheme, s, off = s[:i], s[i+3:], off+i+3
+		a.scheme, s, off, a.url = s[:i], s[i+3:], off+i+3, true
 	} else if strings.HasPrefix(s, "//") {
-		s, off = s[2:], off+2
+		s, off, a.url = s[2:], off+2, true
 	}
 	if i := strings.IndexAny(s, "/?#\\"); i >= 0 {
 		s = s[:i]
@@ -232,15 +242,46 @@ func portText(addr string) (scheme, port string, off int) {
 		s, off = s[i+1:], off+i+1
 	}
 	if strings.HasPrefix(s, "[") {
-		if i := strings.IndexByte(s, ']'); i >= 0 {
-			return scheme, s[i+1:], off + i + 1
+		end := strings.IndexByte(s, ']')
+		if end < 0 {
+			return authority{}
 		}
-		return "", "", 0 // no host, so no port either
+		a.host, a.port, a.offset, a.bracket = s[1:end], s[end+1:], off+end+1, true
+	} else if i := strings.IndexByte(s, ':'); i >= 0 && i == strings.LastIndexByte(s, ':') {
+		a.host, a.port, a.offset = s[:i], s[i:], off+i
+	} else {
+		a.host = s
 	}
-	if i := strings.IndexByte(s, ':'); i >= 0 && strings.LastIndexByte(s, ':') == i {
-		return scheme, s[i:], off + i
+	return a
+}
+
+func (a authority) hostname() string {
+	host := a.host
+	if literal, zone, ok := strings.Cut(host, "%"); ok {
+		if strings.Contains(literal, ":") {
+			if !a.url {
+				return literal
+			}
+			if rest, encoded := strings.CutPrefix(zone, "25"); encoded && validName(rest) {
+				return literal
+			}
+		}
+		if a.url {
+			raw := host
+			if a.bracket {
+				raw = "[" + host + "]"
+			}
+			u, err := url.Parse("//" + raw)
+			if err != nil {
+				return ""
+			}
+			host = u.Hostname()
+		}
+		if strings.Contains(host, ":") {
+			host, _, _ = strings.Cut(host, "%")
+		}
 	}
-	return scheme, "", 0 // no port, or a bare IPv6 address
+	return host
 }
 
 // schemePort returns the default port of a URL scheme that has one.
@@ -298,7 +339,7 @@ func newPortIndex(groups []portGroup, all *Matcher) *portIndex {
 	if cuts[len(cuts)-1] == 65536 {
 		cuts = cuts[:len(cuts)-1]
 	}
-	if len(cuts)*len(groups) > maxCover {
+	if len(groups) > maxCover/len(cuts) {
 		x.fallback = true
 		return x
 	}
@@ -364,55 +405,4 @@ func rangeRule(first, last netip.Addr) (Rule, error) {
 		return Rule{Kind: RuleIP, Prefix: ps[0]}, nil
 	}
 	return Rule{Kind: RuleIP, Prefix: netip.PrefixFrom(first, first.BitLen()), Last: last}, nil
-}
-
-// rangePrefixes appends the CIDR prefixes that cover first to last exactly,
-// at most two for each prefix length.
-func rangePrefixes(first, last netip.Addr, out []netip.Prefix) []netip.Prefix {
-	lo, hi, n := u128From(first), u128From(last), 128
-	if first.Is4() {
-		n = 32
-	}
-	for {
-		// The largest block that starts at lo and ends within hi.
-		size := min(trailingZeros128(lo, n), n)
-		for size > 0 && blockEnd(lo, size).cmp(hi) > 0 {
-			size--
-		}
-		out = append(out, netip.PrefixFrom(addrOf(lo, n), n-size))
-		end := blockEnd(lo, size)
-		if end.cmp(hi) >= 0 {
-			return out
-		}
-		lo, _ = end.addOne()
-	}
-}
-
-// trailingZeros128 returns the trailing zero bits of v, an address of n bits.
-func trailingZeros128(v u128, n int) int {
-	if v.lo != 0 {
-		return bits.TrailingZeros64(v.lo)
-	}
-	if v.hi != 0 {
-		return 64 + bits.TrailingZeros64(v.hi)
-	}
-	return n
-}
-
-// blockEnd returns the last address of the block of 2^size addresses at lo.
-func blockEnd(lo u128, size int) u128 {
-	m := hostMask128(128 - size)
-	return u128{lo.hi | m.hi, lo.lo | m.lo}
-}
-
-func addrOf(v u128, n int) netip.Addr {
-	if n == 32 {
-		var b [4]byte
-		binary.BigEndian.PutUint32(b[:], uint32(v.lo&0xffffffff))
-		return netip.AddrFrom4(b)
-	}
-	var b [16]byte
-	binary.BigEndian.PutUint64(b[:8], v.hi)
-	binary.BigEndian.PutUint64(b[8:], v.lo)
-	return netip.AddrFrom16(b)
 }

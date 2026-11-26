@@ -109,33 +109,40 @@ func TestCodeNames(t *testing.T) {
 // them, and are compiled again when needed.
 func TestFileEntriesReleased(t *testing.T) {
 	geo := testGeoData(t)
-	compileMany := func() int {
-		n := 0
-		for i := range 20 {
-			n += mustCompile(geo, []string{fmt.Sprintf("geosite:cn@x%d", i), "geoip:us"}).Len()
+	matchers := make([]*Matcher, 0, 20)
+	for i := range 20 {
+		m := mustCompile(geo, []string{fmt.Sprintf("geosite:cn@x%d", i), "geoip:us"})
+		if m.Len() != 2 {
+			t.Fatalf("compiled %d rules, want 2", m.Len())
 		}
-		return n
+		matchers = append(matchers, m)
 	}
 	entries := func() int {
 		geo.mu.Lock()
 		defer geo.mu.Unlock()
 		n := 0
 		for _, f := range geo.files {
-			n += len(f.siteSets) + len(f.ipSets)
+			f.mu.Lock()
+			for _, p := range f.siteSets {
+				if p.Value() != nil {
+					n++
+				}
+			}
+			for _, p := range f.ipSets {
+				if p.Value() != nil {
+					n++
+				}
+			}
+			f.mu.Unlock()
 		}
 		return n
 	}
-	if n := compileMany(); n != 40 {
-		t.Fatalf("compiled %d rules, want 40", n)
+	if n := entries(); n != 21 {
+		t.Fatalf("%d live cache entries, want 21", n)
 	}
-	if n := entries(); n == 0 || n > 21 {
-		t.Fatalf("%d entries, want at most 21", n)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for entries() != 0 && time.Now().Before(deadline) {
-		runtime.GC()
-		time.Sleep(10 * time.Millisecond)
-	}
+	runtime.KeepAlive(matchers)
+	// GC clears the weak pointers. Removal of their map keys can run later.
+	runtime.GC()
 	if n := entries(); n != 0 {
 		t.Fatalf("%d entries left after their Matchers went away", n)
 	}

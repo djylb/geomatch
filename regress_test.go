@@ -19,7 +19,7 @@ func TestHostOfIgnoresEmbeddedScheme(t *testing.T) {
 	for in, want := range map[string]string{
 		"blocked.com/login?next=https://allowed.com/": "blocked.com",
 		"blocked.com?r=https://allowed.com":           "blocked.com",
-		"http://ex%61mple.com/":                       "ex%61mple.com",
+		"http://ex%61mple/":                           "",
 		"[fe80::1%25eth0]:80":                         "fe80::1",
 	} {
 		if got := HostOf(in); got != want {
@@ -128,7 +128,7 @@ func TestIndexDatEdgeCases(t *testing.T) {
 		datEntry{code: "dup", domains: []Domain{{Type: DomainFull, Value: "first.test"}}},
 		datEntry{code: "DUP", domains: []Domain{{Type: DomainFull, Value: "second.test"}}},
 	)...)
-	index, err := indexDat(bytes.NewReader(file), int64(len(file)))
+	index, err := indexDat(bytes.NewReader(file), int64(len(file)), GeoLimits{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestLiteralIndexLinearOutputs(t *testing.T) {
 		t.Fatalf("%d output entries for %d literals", total, len(lits))
 	}
 	hits := 0
-	x.scan(strings.Repeat("a", 3), func(int32) bool { hits++; return false })
+	x.scan(strings.Repeat("a", 3), func(int32, int) bool { hits++; return false })
 	if hits != 6 { // a three times, aa twice, aaa once
 		t.Fatalf("%d hits, want 6", hits)
 	}
@@ -282,7 +282,7 @@ func TestRulesCannotChangeMatcher(t *testing.T) {
 	m := mustCompile(testGeoData(t), []string{"ext-domain:geosite.dat:cn@cn"})
 	m.Rules()[0].Attrs[0] = "ads"
 	r, ok := m.Find("qq.com")
-	r.Attrs[0] = "ads"
+	r.Copy().Attrs[0] = "ads"
 	if !ok || m.Rules()[0].String() != "ext-domain:geosite.dat:cn@cn" {
 		t.Fatalf("rules changed through returned values: %v", m.Rules())
 	}
@@ -327,7 +327,6 @@ func TestGeoSiteKeywordTrailingDot(t *testing.T) {
 	writeDat(t, dir, "geosite.dat", datEntry{code: "X", domains: []Domain{
 		{Type: DomainKeyword, Value: "Google."},
 		{Type: DomainRoot, Value: "Example.COM."},
-		{Type: DomainFull, Value: "."},
 	}})
 	geo := NewGeoData(GeoFiles{Site: filepath.Join(dir, "geosite.dat")})
 	domains, err := geo.LoadSite("", "x")

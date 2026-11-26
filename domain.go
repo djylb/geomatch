@@ -1,7 +1,7 @@
 package geomatch
 
 import (
-	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 )
@@ -15,7 +15,7 @@ type domainSet struct {
 	table      *domainTable     // names after finish
 	index      *literalIndex    // keywords, then the literals of litOwner
 	keywords   []string
-	regexps    []*regexp.Regexp
+	regexps    []*hostRegexp
 	lits       []string // the literal each regexp requires, or ""
 	dotless    []string
 	litOwner   []int // the regexp of each literal after the keywords
@@ -36,16 +36,9 @@ func (d *domainSet) addKeyword(keyword string) {
 	d.keywords = append(d.keywords, keyword)
 }
 
-// addRegexp adds a regexp: rule or entry and returns its compiled form, which
-// the rule's probe shares.
-func (d *domainSet) addRegexp(pattern string) (*regexp.Regexp, error) {
-	re, err := regexp.Compile("(?i)" + pattern)
-	if err != nil {
-		return nil, err
-	}
+func (d *domainSet) addCompiledRegexp(re *hostRegexp) {
 	d.regexps = append(d.regexps, re)
-	d.lits = append(d.lits, requiredLiteral(pattern))
-	return re, nil
+	d.lits = append(d.lits, re.literal)
 }
 
 // finish builds the name table and the literal index once every rule is
@@ -80,26 +73,8 @@ func (d *domainSet) match(host string) bool {
 	if d.table != nil && d.table.match(host) {
 		return true
 	}
-	if d.index != nil {
-		// Under case folding a non-ASCII host can match a regexp without
-		// containing its literal byte for byte, so those run regardless.
-		ascii := isASCII(host)
-		hit := d.index.scan(host, func(id int32) bool {
-			if int(id) < len(d.keywords) {
-				return true
-			}
-			return ascii && d.regexps[d.litOwner[int(id)-len(d.keywords)]].MatchString(host)
-		})
-		if hit {
-			return true
-		}
-		if !ascii {
-			for _, i := range d.litOwner {
-				if d.regexps[i].MatchString(host) {
-					return true
-				}
-			}
-		}
+	if d.index != nil && d.matchIndexed(host, func(i int) bool { return d.regexps[i].MatchString(host) }) {
+		return true
 	}
 	for _, i := range d.free {
 		if d.regexps[i].MatchString(host) {
@@ -111,12 +86,34 @@ func (d *domainSet) match(host string) bool {
 			return true
 		}
 		for _, k := range d.dotless {
-			if strings.Contains(host, k) {
+			if containsFold(host, k) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// matchIndexed evaluates each candidate expression once. The mask covers
+// small sets; larger indexes can check earlier text in the bounded host.
+func (d *domainSet) matchIndexed(host string, matches func(int) bool) bool {
+	var seen uint64
+	return d.index.scan(host, func(id int32, end int) bool {
+		if int(id) < len(d.keywords) {
+			return true
+		}
+		i := d.litOwner[int(id)-len(d.keywords)]
+		if i < 64 {
+			bit := uint64(1) << i
+			if seen&bit != 0 {
+				return false
+			}
+			seen |= bit
+		} else if containsFold(host[:end-1], d.lits[i]) {
+			return false
+		}
+		return matches(i)
+	})
 }
 
 // nameFlags returns the nameExact and nameSub flags of the names of full:,
@@ -137,13 +134,13 @@ func nameFlags(k RuleKind) uint8 {
 // matchName reports whether host matches name with flags, as a domainTable
 // matches it: as name itself with nameExact, or a subdomain with nameSub.
 func matchName(host, name string, flags uint8) bool {
-	return flags&nameExact != 0 && host == name || flags&nameSub != 0 && isSubdomain(host, name)
+	return flags&nameExact != 0 && strings.EqualFold(host, name) || flags&nameSub != 0 && isSubdomain(host, name)
 }
 
 // isSubdomain reports whether host is a subdomain of domain.
 func isSubdomain(host, domain string) bool {
 	n := len(host) - len(domain)
-	return n > 0 && host[n-1] == '.' && host[n:] == domain
+	return n > 0 && host[n-1] == '.' && strings.EqualFold(host[n:], domain)
 }
 
 func isASCII(s string) bool {
@@ -155,20 +152,16 @@ func isASCII(s string) bool {
 	return true
 }
 
-// addDomains adds geosite entries.
-func (d *domainSet) addDomains(domains []Domain) {
-	for _, dom := range domains {
-		switch dom.Type {
-		case DomainFull:
-			d.addName(dom.Value, nameExact)
-		case DomainRoot:
-			d.addName(dom.Value, nameExact|nameSub)
-		case DomainKeyword:
-			d.addKeyword(dom.Value)
-		case DomainRegexp:
-			// An entry that does not compile is left out.
-			_, _ = d.addRegexp(dom.Value)
-		}
+func (d *domainSet) addDomain(dom Domain, re *hostRegexp) {
+	switch dom.Type {
+	case DomainFull:
+		d.addName(dom.Value, nameExact)
+	case DomainRoot:
+		d.addName(dom.Value, nameExact|nameSub)
+	case DomainKeyword:
+		d.addKeyword(dom.Value)
+	case DomainRegexp:
+		d.addCompiledRegexp(re)
 	}
 }
 
@@ -178,9 +171,9 @@ func mergeDomainSets(sets []*domainSet) *domainSet {
 	m := &domainSet{}
 	for _, s := range sets {
 		if t := s.table; t != nil {
-			start := uint32(0)
+			start := 0
 			for i, end := range t.ends {
-				m.addName(string(t.data[start:end]), t.flags[i])
+				m.addName(t.data[start:end], t.flags[i])
 				start = end
 			}
 		}
@@ -192,4 +185,139 @@ func mergeDomainSets(sets []*domainSet) *domainSet {
 	}
 	m.finish()
 	return m
+}
+
+func foldByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+func containsFold(host, part string) bool {
+	for i := 0; i+len(part) <= len(host); i++ {
+		if strings.EqualFold(host[i:i+len(part)], part) {
+			return true
+		}
+	}
+	return false
+}
+
+// A hostRegexp runs the standard syntax program on folded ASCII bytes.
+// Boolean matching needs neither capture histories nor ordered alternatives.
+type hostRegexp struct {
+	prog    *syntax.Prog
+	literal string
+}
+
+func parseHostRegexp(pattern string, compile bool) (*hostRegexp, error) {
+	tree, err := syntax.Parse(pattern, syntax.Perl|syntax.FoldCase)
+	if err != nil || !compile {
+		return nil, err
+	}
+	tree = tree.Simplify()
+	prog, err := syntax.Compile(tree)
+	if err != nil {
+		return nil, err
+	}
+	return &hostRegexp{prog: prog, literal: requiredLiteral(tree)}, nil
+}
+
+// Two intrusive worklists, one per input boundary in flight. The stamp
+// deduplicates instructions, including cycles of empty transitions. Normalized
+// host names have at most 253 bytes, so every boundary has a nonzero byte stamp.
+type regexpSlot struct {
+	next [2]int
+	seen [2]uint8
+}
+
+// Each stack frame supplies one page of work space. Large programs link
+// pages by page number, with a skip link that clears its lowest set bit.
+// All mutable state belongs to this call, including on the first query.
+type regexpPage struct {
+	prev, skip *regexpPage
+	index      int
+	slots      [256]regexpSlot
+}
+
+func (p *regexpPage) at(index int) *regexpPage {
+	for p.index > index {
+		if p.skip != nil && p.skip.index >= index {
+			p = p.skip
+		} else {
+			p = p.prev
+		}
+	}
+	return p
+}
+
+func (p *regexpPage) slot(pc int) *regexpSlot {
+	return &p.at(pc / 256).slots[pc%256]
+}
+
+func (r *hostRegexp) MatchString(host string) bool {
+	var first regexpPage
+	return r.withPages(host, &first)
+}
+
+func (r *hostRegexp) withPages(host string, p *regexpPage) bool {
+	if p.index >= (len(r.prog.Inst)-1)/len(p.slots) {
+		return r.run(host, p)
+	}
+	index := p.index + 1
+	next := regexpPage{prev: p, skip: p.at(index & (index - 1)), index: index}
+	return r.withPages(host, &next)
+}
+
+func (p *regexpPage) push(head *int, pc int, stamp uint8) {
+	if pc == 0 { // instruction zero is the failure state and list terminator
+		return
+	}
+	s := p.slot(pc)
+	i := stamp & 1
+	if s.seen[i] != stamp {
+		s.seen[i] = stamp
+		s.next[i] = *head
+		*head = pc
+	}
+}
+
+func (r *hostRegexp) run(host string, p *regexpPage) bool {
+	var head int
+	before := rune(-1)
+	for pos := 0; pos <= len(host); pos++ {
+		after := rune(-1)
+		if pos < len(host) {
+			after = rune(foldByte(host[pos]))
+		}
+		ctx := syntax.EmptyOpContext(before, after)
+		stamp := uint8(pos + 1)
+		p.push(&head, r.prog.Start, stamp)
+		var next int
+		for head != 0 {
+			pc := head
+			head = p.slot(pc).next[stamp&1]
+			inst := &r.prog.Inst[pc]
+			switch inst.Op {
+			case syntax.InstMatch:
+				return true
+			case syntax.InstAlt, syntax.InstAltMatch:
+				p.push(&head, int(inst.Arg), stamp)
+				p.push(&head, int(inst.Out), stamp)
+			case syntax.InstCapture, syntax.InstNop:
+				p.push(&head, int(inst.Out), stamp)
+			case syntax.InstEmptyWidth:
+				if uint32(ctx)&inst.Arg == inst.Arg {
+					p.push(&head, int(inst.Out), stamp)
+				}
+			case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
+				if after >= 0 && inst.MatchRune(after) {
+					p.push(&next, int(inst.Out), stamp+1)
+				}
+			case syntax.InstFail:
+			}
+		}
+		head, before = next, after
+	}
+	return false
 }

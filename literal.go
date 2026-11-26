@@ -89,12 +89,12 @@ func newLiteralIndex(lits []string) *literalIndex {
 	return x
 }
 
-// scan calls hit with the id of every literal occurrence in text until hit
+// scan calls hit with the id and exclusive end offset of each occurrence until hit
 // returns true, and reports whether it did.
-func (x *literalIndex) scan(text string, hit func(id int32) bool) bool {
+func (x *literalIndex) scan(text string, hit func(id int32, end int) bool) bool {
 	s := int32(0)
 	for i := range len(text) {
-		b := text[i]
+		b := foldByte(text[i])
 		for {
 			if t, ok := x.nodes[s].step(b); ok {
 				s = t
@@ -106,8 +106,10 @@ func (x *literalIndex) scan(text string, hit func(id int32) bool) bool {
 			s = x.nodes[s].fail
 		}
 		for d := s; d != 0; d = x.nodes[d].dict {
-			if slices.ContainsFunc(x.nodes[d].out, hit) {
-				return true
+			for _, id := range x.nodes[d].out {
+				if hit(id, i+1) {
+					return true
+				}
 			}
 		}
 	}
@@ -119,12 +121,8 @@ func (x *literalIndex) scan(text string, hit func(id int32) bool) bool {
 // prefilter: two bytes of specific text, or three of a top-level domain such
 // as .com, which many hosts contain and is preferred least. It looks at the
 // top-level sequence of the expression only.
-func requiredLiteral(pattern string) string {
-	re, err := syntax.Parse(pattern, syntax.Perl)
-	if err != nil {
-		return ""
-	}
-	lit := longestRequired(re.Simplify())
+func requiredLiteral(re *syntax.Regexp) string {
+	lit := longestRequired(re)
 	if !usableLiteral(lit) {
 		return ""
 	}

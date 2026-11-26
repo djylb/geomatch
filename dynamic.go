@@ -12,16 +12,11 @@ import (
 // for a Policy, Levels or Router, which see each change at their next query.
 // The rules of its Matcher are the prefixes, as Find and Decide report them.
 //
-// A change costs little; the next Matcher builds the set again, in time
-// that grows as n log n with its size, once for any number of changes before
-// it. For sets of many thousands of prefixes that change between most
-// queries, apply changes in batches, as with one Add of many prefixes, so
-// that queries do not build it each time. The zero IPSet is empty and ready to use, and its methods are safe for
-// concurrent use.
+// Updates rebuild the immutable matcher once per batch. The zero IPSet is ready for use.
 type IPSet struct {
 	mu       sync.Mutex
 	prefixes map[netip.Prefix]struct{}
-	cur      atomic.Pointer[Matcher] // nil when a change came after it
+	cur      atomic.Pointer[Matcher] // nil until the first change
 }
 
 // Add adds prefixes, and single addresses as prefixes of their full length,
@@ -42,6 +37,7 @@ func (s *IPSet) change(prefixes []netip.Prefix, add bool) {
 	if s.prefixes == nil {
 		s.prefixes = make(map[netip.Prefix]struct{})
 	}
+	changed := false
 	for _, p := range prefixes {
 		if !p.IsValid() {
 			continue
@@ -55,7 +51,10 @@ func (s *IPSet) change(prefixes []netip.Prefix, add bool) {
 		} else {
 			delete(s.prefixes, p)
 		}
-		s.cur.Store(nil)
+		changed = true
+	}
+	if changed {
+		s.rebuildLocked()
 	}
 }
 
@@ -88,8 +87,7 @@ func (s *IPSet) Len() int {
 }
 
 // Matcher returns a Matcher of the prefixes as they are now, built again
-// when they changed since the last one, and taken without locking while they
-// did not; it implements MatcherSource. A nil IPSet has none.
+// on each change and taken without locking; it implements MatcherSource. A nil IPSet has none.
 func (s *IPSet) Matcher() *Matcher {
 	if s == nil {
 		return nil
@@ -97,16 +95,13 @@ func (s *IPSet) Matcher() *Matcher {
 	if m := s.cur.Load(); m != nil {
 		return m
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m := s.cur.Load(); m != nil {
-		return m
-	}
+	return matchNothing
+}
+
+func (s *IPSet) rebuildLocked() {
 	b := newBuilder(nil)
 	for _, p := range s.sortedLocked() {
-		_ = b.add(Rule{Kind: RuleIP, Prefix: p}) // never fails for a valid prefix
+		_ = b.add(Rule{Kind: RuleIP, Prefix: p}, nil) // never fails for a valid prefix
 	}
-	m := b.finish()
-	s.cur.Store(m)
-	return m
+	s.cur.Store(b.finish())
 }

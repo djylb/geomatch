@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"net/netip"
 	"os"
 	"path"
@@ -36,7 +37,8 @@ type Domain struct {
 	// Value is lowercase, except for regular expressions, which match
 	// regardless of case. The names of DomainRoot and DomainFull entries are
 	// in the form that hosts match in: without a trailing dot, and with
-	// internationalized labels in their xn-- form.
+	// internationalized labels in their xn-- form. Keywords also encode internationalized
+	// labels and preserve leading and trailing dots.
 	Value string
 	// Attrs are the lowercase attribute keys, such as "cn" or "ads", that
 	// geosite:code@attr rules select by.
@@ -70,8 +72,9 @@ type GeoData struct {
 	cfg        GeoFiles
 	cfgGen     uint64 // counts SetFiles
 	gen        uint64 // counts SetFiles and changes seen in files
-	files      map[string]*datFile
-	missing    map[string]bool      // files that did not exist, for Check
+	files      map[fileKey]*datFile
+	tracked    map[fileKey]*fileVersion
+	missing    map[fileKey]bool     // files that did not exist, for Check
 	siteCombos weakCache[domainSet] // merged entries by comboKey
 	ipCombos   weakCache[ipSet]
 
@@ -93,7 +96,64 @@ type GeoFiles struct {
 	// FS, if set, holds the files, such as an embed.FS or an fs.FS of data
 	// fetched at run time; the paths above are then slash-separated paths
 	// in it. Nil reads the operating system's files.
+	// A custom FS must enforce the directory boundary of ExtLocal, including symlinks.
 	FS fs.FS
+	// Limits bounds geodata reads and cache size. Zero fields use the defaults.
+	Limits GeoLimits
+}
+
+// GeoLimits bounds resources used for untrusted files. Positive fields override defaults.
+type GeoLimits struct {
+	// MaxFileBytes defaults to 512 MiB. MaxRecordBytes defaults to 64 MiB.
+	MaxFileBytes, MaxRecordBytes int64
+	// MaxIndexBytes budgets code bytes and per-entry overhead, default 16 MiB.
+	MaxIndexBytes int64
+	// MaxFiles bounds cached indexes and open files per compile, default 256.
+	MaxFiles int
+}
+
+func (l GeoLimits) defaults() GeoLimits {
+	if l.MaxFileBytes <= 0 {
+		l.MaxFileBytes = 512 << 20
+	}
+	if l.MaxRecordBytes <= 0 {
+		l.MaxRecordBytes = 64 << 20
+	}
+	if l.MaxIndexBytes <= 0 {
+		l.MaxIndexBytes = 16 << 20
+	}
+	if l.MaxFiles <= 0 {
+		l.MaxFiles = 256
+	}
+	return l
+}
+
+type fileKey struct{ name, root string }
+
+func (k fileKey) open(fsys fs.FS) (fs.File, error) {
+	if fsys != nil {
+		f, err := fsys.Open(fsPath(k.name))
+		return f, k.openError(err)
+	}
+	if k.root != "" {
+		if runtime.GOOS == "js" {
+			return nil, fmt.Errorf("%w: ExtLocal on js requires a confined FS", ErrExtDenied)
+		}
+		rel, err := filepath.Rel(k.root, k.name)
+		if err != nil {
+			return nil, err
+		}
+		f, err := os.OpenInRoot(k.root, rel)
+		return f, k.openError(err)
+	}
+	return os.Open(k.name)
+}
+
+func (k fileKey) openError(err error) error {
+	if err != nil && k.root != "" && !errors.Is(err, fs.ErrNotExist) {
+		return withClass(err, ErrExtDenied)
+	}
+	return err
 }
 
 // NewGeoData returns a GeoData that reads files.
@@ -124,11 +184,12 @@ func (g *GeoData) SetFiles(files GeoFiles) {
 	defer g.mu.Unlock()
 	g.cfg = files.trimmed()
 	g.cfgGen++
+	g.tracked, g.missing = nil, nil
 	g.resetLocked()
 }
 
 // Generation returns a number that grows whenever g sees its files change:
-// SetFiles, a file indexed again because it changed, and changes that Check
+// SetFiles, index eviction, a changed or accessible file, and changes that Check
 // finds. RefreshLives uses it to refresh only the Lives whose files may have
 // changed.
 func (g *GeoData) Generation() uint64 {
@@ -140,58 +201,45 @@ func (g *GeoData) Generation() uint64 {
 	return g.gen
 }
 
-// Check looks at the metadata of every file that g has read, or failed to
-// find, and returns the generation, which grows if one changed or appeared.
+// Check checks currently tracked file versions and recent failed opens for
+// changes and returns the generation. MaxFiles bounds the indexed files
+// tracked. Eviction advances the generation and ends tracking of that file
+// until it is indexed again.
 func (g *GeoData) Check() uint64 {
 	if g == nil {
 		return 0
 	}
 	g.mu.Lock()
 	v := g.viewLocked()
-	type seen struct {
-		name string
-		f    *datFile
-	}
-	var files []seen
-	for name, f := range g.files {
-		files = append(files, seen{name, f})
-	}
-	var missing []string
-	for name := range g.missing {
-		missing = append(missing, name)
-	}
+	tracked := maps.Clone(g.tracked)
+	missing := maps.Clone(g.missing)
+	epoch := g.gen
 	g.mu.Unlock()
-
-	var changed []seen
-	for _, s := range files {
-		if fileChanged(v.cfg.FS, s.name, s.f.info) {
-			changed = append(changed, s)
+	var changed, appeared []fileKey
+	for k, info := range tracked {
+		if fileChanged(v.cfg.FS, k, info) {
+			changed = append(changed, k)
 		}
 	}
-	var appeared []string
-	for _, name := range missing {
-		if fileChanged(v.cfg.FS, name, nil) {
-			appeared = append(appeared, name)
+	for k := range missing {
+		if fileChanged(v.cfg.FS, k, nil) {
+			appeared = append(appeared, k)
 		}
 	}
-
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.cfgGen != v.cfgGen {
-		return g.gen // SetFiles counted already
+	if g.gen != epoch {
+		return g.gen
 	}
 	bump := false
-	for _, s := range changed {
-		if g.files[s.name] == s.f {
-			delete(g.files, s.name) // indexed again when next read
-			bump = true
-		}
+	for _, k := range changed {
+		delete(g.tracked, k)
+		delete(g.files, k)
+		bump = true
 	}
-	for _, name := range appeared {
-		if g.missing[name] {
-			delete(g.missing, name)
-			bump = true
-		}
+	for _, k := range appeared {
+		delete(g.missing, k)
+		bump = true
 	}
 	if bump {
 		g.gen++
@@ -203,9 +251,25 @@ func (g *GeoData) Check() uint64 {
 // exist, which rules can name without limit.
 const maxMissing = 1024
 
-// view is the files of a GeoData as one compile reads them, even if
-// SetFiles changes them meanwhile.
+// fileBatch pins handles and errors for the lifetime of one compile.
+type fileBatch struct {
+	versions        map[string]*fileVersion
+	opened          map[fileKey]openedFile
+	handles         int
+	requiredPrivate map[string]bool
+}
+
+func (b *fileBatch) close() {
+	for _, o := range b.opened {
+		if o.handle != nil {
+			_ = o.handle.Close()
+		}
+	}
+}
+
 type view struct {
+	access ExtAccess
+	batch  *fileBatch
 	cfg    GeoFiles
 	cfgGen uint64
 }
@@ -238,7 +302,7 @@ const (
 // named file as an ext-ip: rule names it, so relative to Dir as GeoFiles
 // tells, or of the IP file when file is empty. The code PRIVATE falls back to
 // the built-in private and special-use ranges when the file lacks it or
-// cannot be read.
+// is malformed. Access denials and resource limit errors are reported.
 func (g *GeoData) LoadIP(file, code string) (GeoIP, error) {
 	geo, _, err := g.load(file, code, kindIP)
 	if privateFallback(kindIP, code, err) {
@@ -279,13 +343,11 @@ func (g *GeoData) SiteAttrs(file, code string) ([]string, error) {
 	var attrs []string
 	for _, d := range domains {
 		for _, a := range d.Attrs {
-			if a = lowerASCII(a); !slices.Contains(attrs, a) {
-				attrs = append(attrs, a)
-			}
+			attrs = append(attrs, lowerASCII(a))
 		}
 	}
 	slices.Sort(attrs)
-	return attrs, nil
+	return slices.Compact(attrs), nil
 }
 
 // isPrivate reports whether code, case-insensitive, is PRIVATE, for which
@@ -298,7 +360,7 @@ func isPrivate(code string) bool {
 // the entry for code that a geoip rule, or LoadIP, of kind failed to read
 // with err: the PRIVATE code of a geoip file that lacks it or cannot be read.
 func privateFallback(kind int, code string, err error) bool {
-	return err != nil && kind == kindIP && isPrivate(code)
+	return err != nil && kind == kindIP && isPrivate(code) && !errors.Is(err, ErrExtDenied) && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, ErrLimit)
 }
 
 // prefixed returns err, if any, with the package name, as an error of the
@@ -332,28 +394,32 @@ func (v view) fileName(file string, kind int) (string, error) {
 	return v.extPath(file, kind)
 }
 
-// openNamedLocked opens the file named file, as fileName reads it, of the
-// current files, and returns its name and index, and the open handle, which
-// the caller closes.
-func (g *GeoData) openNamedLocked(file string, kind int) (string, *datFile, geoFile, error) {
-	v := g.viewLocked()
+func (v view) key(file string, kind int) (fileKey, error) {
 	name, err := v.fileName(file, kind)
-	if err != nil {
-		return "", nil, nil, err
+	k := fileKey{name: name}
+	if file != "" && v.access == ExtLocal {
+		k.root = v.extDir(filepath.Dir, kind)
 	}
-	f, handle, _, err := g.openLocked(v, name)
-	return name, f, handle, err
+	return k, err
+}
+
+func (g *GeoData) named(file string, kind int) (fileKey, openedFile, error) {
+	v := g.view()
+	k, err := v.key(file, kind)
+	if err != nil {
+		return k, openedFile{}, err
+	}
+	o := g.open(v, k)
+	return k, o, o.err
 }
 
 func (g *GeoData) codes(file string, kind int) ([]string, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	_, f, handle, err := g.openNamedLocked(file, kind)
+	_, o, err := g.named(file, kind)
 	if err != nil {
 		return nil, prefixed(err)
 	}
-	_ = handle.Close()
-	return slices.Sorted(maps.Keys(f.index)), nil
+	_ = o.handle.Close()
+	return slices.Sorted(maps.Keys(o.file.index)), nil
 }
 
 // Reset drops the indexes and compiled entries; Matchers already compiled
@@ -365,11 +431,10 @@ func (g *GeoData) Reset() {
 }
 
 // resetLocked drops the indexes and compiled entries, and counts a
-// generation: without the indexes, Check no longer sees the files that Lives
-// were compiled from, so each Live must check its own.
+// generation. Check retains its independent metadata for active files.
 func (g *GeoData) resetLocked() {
 	g.gen++
-	g.files, g.missing, g.siteCombos, g.ipCombos = nil, nil, nil, nil
+	g.files, g.siteCombos, g.ipCombos = nil, nil, nil
 }
 
 // extPath resolves the file name of an ext: rule: a relative name is looked
@@ -413,18 +478,22 @@ func (v view) extDir(dir func(string) string, kind int) string {
 // it, decoded as kind.
 func (g *GeoData) load(file, code string, kind int) (GeoIP, []Domain, error) {
 	code = upperASCII(strings.TrimSpace(code))
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	name, f, handle, err := g.openNamedLocked(file, kind)
+	k, o, err := g.named(file, kind)
 	if err != nil {
 		return GeoIP{}, nil, err
 	}
+	f, handle, name := o.file, o.handle, k.name
 	defer func() { _ = handle.Close() }()
 	isIP, rec, err := f.entryKind(handle, name, code, kind)
 	if err != nil {
 		return GeoIP{}, nil, err
 	}
-	return f.readEntry(handle, name, code, isIP, rec)
+	var domains []Domain
+	geo, err := f.readEntry(handle, name, code, isIP, rec, func(d Domain, _ *hostRegexp) { domains = append(domains, d) })
+	if err != nil {
+		return GeoIP{}, nil, err
+	}
+	return geo, domains, nil
 }
 
 // compiledRule returns the compiled geo entry of a RuleGeoIP, RuleGeoSite or
@@ -465,20 +534,43 @@ func (g *GeoData) compiledRule(v view, r Rule) (*geoIPSet, *domainSet, *source, 
 func (g *GeoData) compiled(v view, file, code string, attrs []string, kind int) (*geoIPSet, *domainSet, *source, error) {
 	code = upperASCII(strings.TrimSpace(code))
 	key := strings.Join(append([]string{code}, attrs...), "@")
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	var geo *geoIPSet
 	var site *domainSet
 	var src *source
-	name, err := v.fileName(file, kind)
+	k, err := v.key(file, kind)
 	if err == nil {
-		var info fs.FileInfo
-		geo, site, info, err = g.compiledLocked(v, name, code, key, attrs, kind)
-		if name != "" {
-			src = &source{fsys: v.cfg.FS, name: name, info: info}
+		o, ok := v.batch.opened[k]
+		if !ok {
+			if v.batch.handles >= v.cfg.Limits.defaults().MaxFiles {
+				return nil, nil, nil, fmt.Errorf("%w: too many geodata files", errGeoLimit)
+			}
+			o = g.open(v, k)
+			if o.err == nil {
+				if v.batch.versions == nil {
+					v.batch.versions = make(map[string]*fileVersion)
+				}
+				if pinned := v.batch.versions[k.name]; pinned != nil && !sameVersion(pinned, o.info) {
+					_ = o.handle.Close()
+					o.handle = nil
+					o.err = fmt.Errorf("%w: %s changed during compilation", ErrGeoData, k.name)
+				} else {
+					v.batch.versions[k.name] = o.info
+				}
+			}
+			v.batch.opened[k] = o
+			if o.handle != nil {
+				v.batch.handles++
+			}
+		}
+		err = o.err
+		if err == nil {
+			geo, site, err = o.compile(k.name, code, key, attrs, kind)
+		}
+		if k.name != "" {
+			src = &source{fsys: v.cfg.FS, key: k, info: o.info}
 		}
 	}
-	if privateFallback(kind, code, err) {
+	if !v.batch.requiredPrivate[file] && privateFallback(kind, code, err) {
 		if src != nil {
 			src.fallback = true
 		}
@@ -487,25 +579,30 @@ func (g *GeoData) compiled(v view, file, code string, attrs []string, kind int) 
 	return geo, site, src, err
 }
 
-func (g *GeoData) compiledLocked(v view, name, code, key string, attrs []string, kind int) (*geoIPSet, *domainSet, fs.FileInfo, error) {
-	f, handle, fi, err := g.openLocked(v, name)
-	if err != nil {
-		return nil, nil, fi, err
-	}
-	defer func() { _ = handle.Close() }()
+func (o openedFile) compile(name, code, key string, attrs []string, kind int) (*geoIPSet, *domainSet, error) {
+	f, handle := o.file, o.handle
 	isIP, rec, err := f.entryKind(handle, name, code, kind)
 	if err != nil {
-		return nil, nil, f.info, err
+		return nil, nil, err
 	}
-	if s := f.ipSets.get(code); s != nil && isIP {
-		return s, nil, f.info, nil
+	if isIP {
+		if s := f.ipSets.lookup(&f.mu, code); s != nil {
+			return s, nil, nil
+		}
+	} else if s := f.siteSets.lookup(&f.mu, key); s != nil {
+		return nil, s, nil
 	}
-	if s := f.siteSets.get(key); s != nil && !isIP {
-		return nil, s, f.info, nil
-	}
-	geo, domains, err := f.readEntry(handle, name, code, isIP, rec)
+	var d domainSet
+	geo, err := f.readEntry(handle, name, code, isIP, rec, func(dom Domain, re *hostRegexp) {
+		for _, attr := range attrs {
+			if !slices.Contains(dom.Attrs, attr) {
+				return
+			}
+		}
+		d.addDomain(dom, re)
+	})
 	if err != nil {
-		return nil, nil, f.info, err
+		return nil, nil, err
 	}
 	if isIP {
 		var b ipSetBuilder
@@ -513,14 +610,10 @@ func (g *GeoData) compiledLocked(v view, name, code, key string, attrs []string,
 			b.addPrefix(p)
 		}
 		s := &geoIPSet{set: b.build(), inverse: geo.Inverse}
-		f.ipSets.put(&g.mu, code, s)
-		return s, nil, f.info, nil
+		return f.ipSets.publish(&f.mu, code, s), nil, nil
 	}
-	d := &domainSet{}
-	d.addDomains(filterAttrs(domains, attrs))
 	d.finish()
-	f.siteSets.put(&g.mu, key, d)
-	return nil, d, f.info, nil
+	return nil, f.siteSets.publish(&f.mu, key, &d), nil
 }
 
 // mergedSites returns one set holding the domains of sets, built once for
@@ -542,20 +635,11 @@ func (g *GeoData) mergedIPs(sets []*ipSet) *ipSet {
 // are merged without holding the lock.
 func merged[T any](g *GeoData, cache *weakCache[T], sets []*T, merge func([]*T) *T) *T {
 	key := comboKey(sets)
-	g.mu.Lock()
-	s := cache.get(key)
-	g.mu.Unlock()
+	s := cache.lookup(&g.mu, key)
 	if s != nil {
 		return s
 	}
-	s = merge(sets)
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if prev := cache.get(key); prev != nil {
-		return prev // merged meanwhile by another caller
-	}
-	cache.put(&g.mu, key, s)
-	return s
+	return cache.publish(&g.mu, key, merge(sets))
 }
 
 // weakCache maps keys to values that it holds only while something else
@@ -563,6 +647,21 @@ func merged[T any](g *GeoData, cache *weakCache[T], sets []*T, merge func([]*T) 
 // methods are called with the lock of its GeoData held, which removing an
 // entry takes.
 type weakCache[T any] map[string]weak.Pointer[T]
+
+func (c *weakCache[T]) lookup(mu *sync.Mutex, key string) *T {
+	mu.Lock()
+	defer mu.Unlock()
+	return c.get(key)
+}
+func (c *weakCache[T]) publish(mu *sync.Mutex, key string, v *T) *T {
+	mu.Lock()
+	defer mu.Unlock()
+	if prev := c.get(key); prev != nil {
+		return prev
+	}
+	c.put(mu, key, v)
+	return v
+}
 
 // get returns the value of key, or nil.
 func (c *weakCache[T]) get(key string) *T {
@@ -596,86 +695,115 @@ func comboKey[T any](sets []*T) string {
 	return strings.Join(parts, ",")
 }
 
-// openLocked opens name of the files v and returns its index, which it
-// builds from the open handle on first use and whenever the file is no
-// longer the one indexed. The caller closes the handle. It also returns the
-// file's stat, even with an error if the file exists, for Matcher.Stale.
-// Indexes are kept only while v has the current files.
-func (g *GeoData) openLocked(v view, name string) (*datFile, geoFile, fs.FileInfo, error) {
-	if name == "" {
-		return nil, nil, nil, ErrNoGeoData
+type openedFile struct {
+	file   *datFile
+	handle geoFile
+	info   *fileVersion
+	err    error
+}
+
+func (g *GeoData) open(v view, k fileKey) openedFile {
+	if k.name == "" {
+		return openedFile{err: ErrNoGeoData}
 	}
-	current := v.cfgGen == g.cfgGen
-	var file fs.File
-	var err error
-	if v.cfg.FS != nil {
-		file, err = v.cfg.FS.Open(fsPath(name))
-	} else {
-		file, err = os.Open(name) //nolint:gosec // the caller names the geodata file; GeoFiles.FS confines it
-	}
+	file, err := k.open(v.cfg.FS)
 	if err != nil {
-		fi, _ := statIn(v.cfg.FS, name) // a file that exists but cannot be opened
-		if fi == nil && current && len(g.missing) < maxMissing {
+		g.mu.Lock()
+		if v.cfgGen == g.cfgGen && len(g.missing) < maxMissing {
 			if g.missing == nil {
-				g.missing = make(map[string]bool)
+				g.missing = make(map[fileKey]bool)
 			}
-			g.missing[name] = true
+			g.missing[k] = true
 		}
-		return nil, nil, fi, err
+		g.mu.Unlock()
+		return openedFile{err: err}
 	}
 	fi, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
-		return nil, nil, nil, err
+		return openedFile{err: err}
 	}
-	handle, readAt := file.(geoFile)
-	prev, cached := g.files[name]
-	if cached && current && sameVersion(prev.info, fi) {
-		if readAt {
-			return prev, handle, fi, nil
+	g.mu.Lock()
+	prev := g.files[k]
+	if v.cfgGen != g.cfgGen {
+		prev = nil
+	}
+	g.mu.Unlock()
+	version := versionOf(fi)
+	o := indexFile(file, version, prev, v.cfg.Limits.defaults())
+	if o.err != nil {
+		return o
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if v.cfgGen != g.cfgGen {
+		return o
+	}
+	if latest := g.files[k]; latest != prev && latest != nil {
+		if sameVersion(latest.info, version) {
+			o.file = latest
 		}
-		_ = file.Close()
-		return prev, nopCloser{bytes.NewReader(prev.data)}, fi, nil
-	}
-	// A file without ReadAt is read into memory and kept with its index.
-	size, data := fi.Size(), []byte(nil)
-	if !readAt {
-		data, err = io.ReadAll(file)
-		_ = file.Close()
-		if err != nil {
-			return nil, nil, fi, err
-		}
-		size, handle = int64(len(data)), nopCloser{bytes.NewReader(data)}
-	}
-	index, err := indexDat(handle, size)
-	if err != nil {
-		_ = handle.Close()
-		return nil, nil, fi, fmt.Errorf("%w: %s", err, name)
-	}
-	f := &datFile{info: fi, index: index, data: data}
-	if !current {
-		return f, handle, fi, nil
+		return o
 	}
 	if g.files == nil {
-		g.files = make(map[string]*datFile)
+		g.files = make(map[fileKey]*datFile)
 	}
-	g.files[name] = f
-	delete(g.missing, name)
-	if cached {
-		g.gen++ // a file that changed
-		// Merged entries may hold entries of the previous version.
-		g.siteCombos, g.ipCombos = nil, nil
+	if g.tracked == nil {
+		g.tracked = make(map[fileKey]*fileVersion)
 	}
-	return f, handle, fi, nil
+	if g.tracked[k] == nil && len(g.tracked) >= v.cfg.Limits.defaults().MaxFiles {
+		for victim := range g.tracked {
+			delete(g.tracked, victim)
+			delete(g.files, victim)
+			break
+		}
+		g.gen++
+	}
+	if old := g.tracked[k]; g.missing[k] || old != nil && !sameVersion(version, old) {
+		g.gen++
+	}
+	delete(g.missing, k)
+	g.tracked[k] = version
+	g.files[k] = o.file
+	return o
 }
 
-// statIn returns the stat of the file name of fsys, or of the operating
-// system if fsys is nil.
-func statIn(fsys fs.FS, name string) (fs.FileInfo, error) {
-	if fsys != nil {
-		return fs.Stat(fsys, fsPath(name))
+func indexFile(file fs.File, fi *fileVersion, prev *datFile, l GeoLimits) openedFile {
+	size := fi.size
+	fail := func(err error) openedFile { _ = file.Close(); return openedFile{info: fi, err: err} }
+	if size < 0 || size > l.MaxFileBytes {
+		return fail(fmt.Errorf("%w: file size %d", errGeoLimit, size))
 	}
-	return os.Stat(name) //nolint:gosec // the caller names the geodata file; GeoFiles.FS confines it
+	handle, readAt := file.(geoFile)
+	if prev != nil && sameVersion(prev.info, fi) {
+		if readAt {
+			return openedFile{file: prev, handle: handle, info: fi}
+		}
+		if prev.data != nil {
+			_ = file.Close()
+			return openedFile{file: prev, handle: nopCloser{bytes.NewReader(prev.data)}, info: fi}
+		}
+	}
+	var data []byte
+	if !readAt {
+		var err error
+		budget := min(l.MaxFileBytes, int64(math.MaxInt)-1)
+		data, err = io.ReadAll(io.LimitReader(file, budget+1))
+		if err != nil {
+			return fail(err)
+		}
+		if int64(len(data)) > budget {
+			return fail(errGeoLimit)
+		}
+		_ = file.Close()
+		size, handle = int64(len(data)), nopCloser{bytes.NewReader(data)}
+	}
+	index, err := indexDat(handle, size, l)
+	if err != nil {
+		_ = handle.Close()
+		return openedFile{info: fi, err: err}
+	}
+	return openedFile{file: &datFile{info: fi, index: index, data: data}, handle: handle, info: fi}
 }
 
 // fsPath returns name as a path of GeoFiles.FS.
@@ -706,40 +834,22 @@ var builtinPrivate = sync.OnceValue(func() *geoIPSet {
 	return &geoIPSet{set: b.build()}
 })
 
-// filterAttrs returns the domains that have every attribute in attrs.
-func filterAttrs(domains []Domain, attrs []string) []Domain {
-	if len(attrs) == 0 {
-		return domains
-	}
-	var out []Domain
-next:
-	for _, d := range domains {
-		for _, a := range attrs {
-			if !slices.Contains(d.Attrs, a) {
-				continue next
-			}
-		}
-		out = append(out, d)
-	}
-	return out
-}
-
 // Source is a geodata file that a Matcher was compiled from.
 type Source struct {
 	File string
-	// Missing reports that the file did not exist, so that the rules
-	// needing it were skipped.
+	// Missing reports that compilation could obtain no file metadata,
+	// for example because the file was absent or access was denied.
 	Missing bool
 	Size    int64
 	ModTime time.Time
 }
 
-// source is a file read for a Matcher, with the version read, or a nil info
-// if it did not exist.
+// source is a file read for a Matcher, with the version read, or nil info
+// when the file could not be opened or statted.
 type source struct {
 	fsys fs.FS
-	name string
-	info fs.FileInfo
+	key  fileKey
+	info *fileVersion
 	// fallback marks a file whose entry could not be read, for which the
 	// built-in private ranges stand in.
 	fallback bool
@@ -748,24 +858,29 @@ type source struct {
 // export returns s as a Source.
 func (s source) export() Source {
 	if s.info == nil {
-		return Source{File: s.name, Missing: true}
+		return Source{File: s.key.name, Missing: true}
 	}
-	return Source{File: s.name, Size: s.info.Size(), ModTime: s.info.ModTime()}
+	return Source{File: s.key.name, Size: s.info.size, ModTime: s.info.mod}
 }
 
 // changed reports whether the file named by s is no longer the version
 // read, or exists after it did not.
 func (s source) changed() bool {
-	return fileChanged(s.fsys, s.name, s.info)
+	return fileChanged(s.fsys, s.key, s.info)
 }
 
 // fileChanged reports whether the file name of fsys, or of the operating
 // system if fsys is nil, is no longer the version info, or exists when info
 // is nil, as it did not.
-func fileChanged(fsys fs.FS, name string, info fs.FileInfo) bool {
-	fi, err := statIn(fsys, name)
-	if info == nil {
-		return err == nil
+func fileChanged(fsys fs.FS, k fileKey, info *fileVersion) bool {
+	f, err := k.open(fsys)
+	if err != nil {
+		return info != nil
 	}
-	return err != nil || !sameVersion(info, fi)
+	defer func() { _ = f.Close() }()
+	if info == nil {
+		return true
+	}
+	fi, err := f.Stat()
+	return err != nil || !sameVersion(info, versionOf(fi))
 }

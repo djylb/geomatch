@@ -134,7 +134,7 @@ func (l Levels) allows(t target) bool {
 			}
 			continue
 		}
-		if allowed, ok := p.match(t); ok {
+		if allowed, ok := p.lists().match(t); ok {
 			return allowed
 		}
 	}
@@ -149,7 +149,7 @@ func (l Levels) decide(t target) Decision {
 	for i := range l.Policies {
 		p := &l.Policies[i]
 		if l.FirstMatch {
-			if d, ok := p.find(t); ok {
+			if d := p.decide(t); d.Matched {
 				return l.at(d, i)
 			}
 			continue

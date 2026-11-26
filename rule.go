@@ -1,10 +1,10 @@
 package geomatch
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/netip"
-	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
@@ -87,8 +87,7 @@ type Rule struct {
 	Attrs []string
 	// Ports, if any, are the ports the rule matches, sorted and merged;
 	// none means every port, but for RulePort. Regexp: and ext rules have
-	// none. See Matcher for how queries without a port match them. The rules that Find and Decide return share it with
-	// their Matcher, so that they do not allocate: copy it to change it.
+	// none. See Matcher for how queries without a port match them.
 	Ports []PortRange
 	// Kind is what the rule matches and how its value reads.
 	Kind RuleKind
@@ -113,8 +112,10 @@ var (
 // trimRule trims spaces around a rule, and the byte order mark that text
 // saved by some editors starts with.
 func trimRule(s string) string {
-	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
+	return strings.TrimFunc(s, ruleSpace)
 }
+
+func ruleSpace(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' }
 
 // SplitLines splits text into lines for Compile or ParseRules, keeping their
 // positions, so that RuleError.Index+1 is the line number. Lines may end in
@@ -135,11 +136,11 @@ func isComment(s string) bool {
 // parseRule parses s, reading a domain without a kind as a rule of kind
 // plain: RuleKeyword, RuleDomain or RuleFull.
 func parseRule(s string, plain RuleKind) (Rule, error) {
-	r, err := parsePortRule(trimRule(strings.ReplaceAll(s, "：", ":")), plain)
+	r, err := parsePortRule(strings.ReplaceAll(s, "：", ":"), plain)
 	if se, ok := errors.AsType[*SyntaxError](err); ok {
 		// The offset in the rule as written, where a full-width colon
 		// takes three bytes.
-		orig, off := trimRule(s), 0
+		orig, off := s, 0
 		for j := 0; j < se.Offset && off < len(orig); j++ {
 			if strings.HasPrefix(orig[off:], "：") {
 				off += len("：")
@@ -164,13 +165,13 @@ func parsePortRule(s string, plain RuleKind) (Rule, error) {
 		switch strings.ToLower(kind) {
 		case textGeoIP, textGeoSite, textFull, textDomain, textKeyword, textDotless:
 			plainValue, ports, hasPorts := strings.Cut(value, ":")
-			r, err := parseClassic(kind+":"+plainValue, plain)
+			r, err := parseClassic(kind + ":" + plainValue)
 			if err != nil || !hasPorts {
 				return r, err
 			}
 			return withPorts(r, ports, true, len(kind)+len(plainValue)+2)
 		case textRegexp, textExt, textExtIP, textExtDomain:
-			return parseClassic(s, plain)
+			return parseClassic(s)
 		}
 		if strings.Count(s, ":") == 1 && isKindName(kind) && !isPortList(value) && !strings.HasPrefix(value, "//") {
 			return Rule{}, fmt.Errorf("unknown rule kind %q", kind)
@@ -198,11 +199,12 @@ func isPortList(s string) bool {
 func parsePlainPorts(s string, plain RuleKind) (Rule, error) {
 	if strings.HasPrefix(s, "//") || strings.Contains(s, "://") {
 		// A URL: its host, as before, and its port if it has one.
-		r, err := parsePlain(s, plain)
+		a := scanAuthority(s)
+		r, err := parseAuthorityRule(a, plain)
 		if err != nil {
 			return r, err
 		}
-		_, port, off := portText(s)
+		port, off := a.port, a.offset
 		if err := checkPlainText(r, port != ""); err != nil {
 			return Rule{}, err
 		}
@@ -235,11 +237,7 @@ func parsePlainPorts(s string, plain RuleKind) (Rule, error) {
 		addr, ports, has = strings.Cut(s, ":")
 		if strings.TrimSpace(addr) == "*" {
 			// A port rule: every address on the ports.
-			r, err := withPorts(Rule{Kind: RulePort}, ports, true, len(addr)+1)
-			if err == nil && r.Ports == nil {
-				r.Ports = allPorts
-			}
-			return r, err
+			return withPorts(Rule{Kind: RulePort}, ports, true, len(addr)+1)
 		}
 	case n > 1:
 		// A bare IPv6 address, prefix or range, which has no port.
@@ -277,7 +275,7 @@ func checkPlainText(r Rule, ports bool) error {
 		// An address before a -, as 10.0.0.1-x, is a range that does not
 		// parse, rather than a host.
 		return syntaxErr(0, "invalid address range %q", r.text())
-	case ports && isRuleKind(r.text()):
+	case ports && isRuleKind(strings.ToLower(strings.TrimSpace(r.text()))):
 		return syntaxErr(0, "host %q with ports is a rule kind; write it with a kind, as keyword:%s:", r.Value, r.Value)
 	}
 	return nil
@@ -297,6 +295,23 @@ func isAddrRange(s string) bool {
 // parseAddrRange parses an IP address, a CIDR prefix or a range of
 // addresses first-last, which starts at byte off of the rule.
 func parseAddrRange(s string, off int) (Rule, error) {
+	if ip, err := netip.ParseAddr(s); err == nil {
+		// A zone may contain hyphens. A valid second endpoint takes precedence.
+		if zone := ip.Zone(); zone != "" {
+			// The second address can itself have a zone containing hyphens.
+			beforeZone, _, _ := strings.Cut(zone, "%")
+			if i := strings.LastIndexByte(beforeZone, '-'); i >= 0 {
+				if end, e := netip.ParseAddr(strings.TrimSpace(zone[i+1:])); e == nil {
+					r, err := rangeRule(ip, end)
+					if err != nil {
+						return Rule{}, syntaxErr(off, "%v", err)
+					}
+					return r, nil
+				}
+			}
+		}
+		return addressRule(ip), nil
+	}
 	if from, to, ok := strings.Cut(s, "-"); ok {
 		first, err := parseRangeAddr(from, off)
 		if err != nil {
@@ -323,7 +338,7 @@ func parseAddrRange(s string, off int) (Rule, error) {
 	if err != nil {
 		return Rule{}, err
 	}
-	return Rule{Kind: RuleIP, Prefix: netip.PrefixFrom(ip, ip.BitLen())}, nil
+	return addressRule(ip), nil
 }
 
 // parseRangeAddr parses an address of a range, with spaces around it and
@@ -362,15 +377,8 @@ func withPorts(r Rule, text string, has bool, off int) (Rule, error) {
 // parseClassic parses s without its ports, address ranges and port rules,
 // which parsePortRule reads, reading a domain without a kind as a rule of
 // kind plain.
-func parseClassic(s string, plain RuleKind) (Rule, error) {
-	s = trimRule(strings.ReplaceAll(s, "：", ":"))
-	if isComment(s) {
-		return Rule{}, errNoRule
-	}
-	kind, value, ok := strings.Cut(s, ":")
-	if !ok {
-		return parsePlain(s, plain)
-	}
+func parseClassic(s string) (Rule, error) {
+	kind, value, _ := strings.Cut(s, ":")
 	switch strings.ToLower(kind) {
 	case textGeoIP:
 		code, negate, err := parseCode(value)
@@ -399,6 +407,9 @@ func parseClassic(s string, plain RuleKind) (Rule, error) {
 		}
 		rest, negate := strings.CutPrefix(rest, "!")
 		code, attrs, err := splitAttrs(rest)
+		if err == nil {
+			err = checkGeoCode(code)
+		}
 		if err == nil && negate && len(attrs) > 0 {
 			err = errors.New("! with attributes")
 		}
@@ -421,33 +432,19 @@ func parseClassic(s string, plain RuleKind) (Rule, error) {
 		if !isASCII(pattern) {
 			return Rule{}, errNonASCII
 		}
-		// Parsed, which is all of compiling that can fail, as written
-		// first, so that errors quote the pattern without the (?i) that
-		// matching adds; the builder compiles it once.
-		if _, err := syntax.Parse(pattern, syntax.Perl); err != nil {
-			return Rule{}, err
-		}
-		if _, err := syntax.Parse("(?i)"+pattern, syntax.Perl); err != nil {
-			return Rule{}, err
-		}
 		return Rule{Kind: RuleRegexp, Value: pattern}, nil
 	case textDotless:
 		value = strings.TrimSpace(value)
 		if value == "" {
 			return Rule{Kind: RuleDotless}, nil
 		}
-		if strings.Contains(value, ".") {
+		text, err := keywordValue(value)
+		if strings.Contains(text, ".") {
 			return Rule{}, errors.New("dotless value contains a dot")
 		}
-		text, err := keywordValue(value)
 		return Rule{Kind: RuleDotless, Value: text}, err
 	}
-	// A word before a single colon is a misspelt kind, such as ful:x.com,
-	// unless a port or a scheme-relative URL follows it, as in host:443.
-	if strings.Count(s, ":") == 1 && isKindName(kind) && !isPort(value) && !strings.HasPrefix(value, "//") {
-		return Rule{}, fmt.Errorf("unknown rule kind %q", kind)
-	}
-	return parsePlain(s, plain)
+	return Rule{}, fmt.Errorf("unknown rule kind %q", kind)
 }
 
 // isKindName reports whether s could be the kind of a rule: letters, digits,
@@ -466,28 +463,37 @@ func isKindName(s string) bool {
 	return letter
 }
 
-// isPort reports whether s starts with a port number, as after host: in
-// host:port or host:port/path.
-func isPort(s string) bool {
-	if i := strings.IndexAny(s, "/?#"); i >= 0 {
-		s = s[:i]
-	}
-	return s != "" && strings.Trim(s, "0123456789") == ""
-}
-
 // parsePlain parses a rule without a kind: an IP address, a CIDR, an IPv4
 // wildcard, a *-prefixed domain or a plain domain, which is a rule of kind
 // plain.
 func parsePlain(s string, plain RuleKind) (Rule, error) {
-	if p, ok, err := parseIPv4Wildcard(s); ok || err != nil {
-		return Rule{Kind: RuleIP, Prefix: p}, err
-	}
-	if strings.Contains(s, "/") && !strings.Contains(s, "://") && !strings.HasPrefix(s, "//") {
+	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
 			return Rule{}, err
 		}
 		return Rule{Kind: RuleIP, Prefix: normalPrefix(p)}, nil
+	}
+	return parseAuthorityRule(scanAuthority(s), plain)
+}
+
+func parseAuthorityRule(a authority, plain RuleKind) (Rule, error) {
+	s := a.hostname()
+	if a.url && hasSpace(s) {
+		return Rule{}, errNotHost
+	}
+	if !isASCII(s) {
+		s = strings.Map(foldDot, s)
+	}
+	if a.bracket || strings.Contains(s, ":") {
+		ip, err := netip.ParseAddr(s)
+		if err != nil {
+			return Rule{}, err
+		}
+		return addressRule(ip), nil
+	}
+	if p, ok, err := parseIPv4Wildcard(s); ok || err != nil {
+		return Rule{Kind: RuleIP, Prefix: p}, err
 	}
 	if suffix, ok := strings.CutPrefix(s, "*"); ok {
 		k := RuleDomain
@@ -500,17 +506,9 @@ func parsePlain(s string, plain RuleKind) (Rule, error) {
 	if strings.Contains(s, "*") {
 		return Rule{}, errWildcard
 	}
-	if from, to, ok := strings.Cut(s, "-"); ok {
-		if _, err := netip.ParseAddr(strings.TrimSpace(from)); err == nil {
-			if _, err := netip.ParseAddr(strings.TrimSpace(to)); err == nil {
-				return Rule{}, errors.New("IP ranges are not supported; write CIDR prefixes")
-			}
-		}
-	}
-	host := HostOf(s)
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = normalAddr(ip)
-		return Rule{Kind: RuleIP, Prefix: netip.PrefixFrom(ip, ip.BitLen())}, nil
+	host := s
+	if ip, err := netip.ParseAddr(strings.TrimSuffix(host, ".")); err == nil {
+		return addressRule(ip), nil
 	}
 	// A leading dot, as in ".example.com", means the subdomains: a keyword
 	// keeps it, so that it does not match the domain itself.
@@ -528,13 +526,9 @@ func parsePlain(s string, plain RuleKind) (Rule, error) {
 	}
 }
 
-// normalPrefix masks p and writes an IPv4-mapped prefix as IPv4.
-func normalPrefix(p netip.Prefix) netip.Prefix {
-	addr, bits := p.Addr().WithZone(""), p.Bits()
-	if addr.Is4In6() && bits >= 96 {
-		addr, bits = addr.Unmap(), bits-96
-	}
-	return netip.PrefixFrom(addr, bits).Masked()
+func addressRule(ip netip.Addr) Rule {
+	ip = normalAddr(ip)
+	return Rule{Kind: RuleIP, Prefix: netip.PrefixFrom(ip, ip.BitLen())}
 }
 
 // String returns the rule in the syntax ParseRule reads, or "" for the zero
@@ -545,7 +539,7 @@ func (r Rule) String() string {
 	if r.Kind == RulePort {
 		ports := r.Ports
 		if len(ports) == 0 {
-			ports = allPorts
+			ports = allPorts()
 		}
 		return "*:" + portsText(ports)
 	}
@@ -636,21 +630,32 @@ func (r Rule) IsDomain() bool {
 	return r.Kind >= RuleFull && r.Kind <= RulePort
 }
 
-// MarshalText returns the rule as String writes it, or an error for the
-// zero Rule or an unknown kind.
+// MarshalText validates the fields, syntax and length with the default compiler
+// and returns the canonical spelling.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r Rule) MarshalText() ([]byte, error) {
-	if r.Kind < RuleIP || r.Kind > RulePort {
-		return nil, fmt.Errorf("geomatch: cannot write rule kind %d", r.Kind)
+	rd := (Compiler{}).reader(view{})
+	_, normalized, err := rd.structured(r)
+	if err != nil {
+		return nil, err
 	}
-	return []byte(r.String()), nil
+	return []byte(normalized.String()), nil
 }
 
 // UnmarshalText sets r to the rule that ParseRule reads from text.
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r *Rule) UnmarshalText(text []byte) error {
+	if limit := (Limits{}).ruleLen(); len(text) > limit {
+		text = bytes.TrimFunc(text, ruleSpace)
+		if len(text) > limit {
+			if isComment(string(text[:1])) {
+				return &RuleError{Err: errNoRule}
+			}
+			return &RuleError{Err: ruleLengthError(len(text), limit)}
+		}
+	}
 	rule, err := ParseRule(string(text))
 	if err != nil {
 		return err
@@ -667,6 +672,9 @@ func parseCode(value string) (code string, negate bool, err error) {
 	if code == "" {
 		return "", false, errEmptyValue
 	}
+	if err := checkGeoCode(code); err != nil {
+		return "", false, err
+	}
 	if strings.Contains(code, "@") {
 		return "", false, errors.New("attributes on a geoip entry")
 	}
@@ -674,6 +682,13 @@ func parseCode(value string) (code string, negate bool, err error) {
 		return "", false, err
 	}
 	return code, negate, nil
+}
+
+func checkGeoCode(code string) error {
+	if strings.HasPrefix(strings.TrimSpace(code), "!") {
+		return errors.New("unexpected ! in geodata code")
+	}
+	return nil
 }
 
 // checkName checks a geodata code or attribute, which holds no colon,
@@ -722,32 +737,22 @@ func splitAttrs(value string) (code string, attrs []string, err error) {
 		if err := checkName(a); err != nil {
 			return "", nil, err
 		}
-		if !slices.Contains(attrs, a) {
-			attrs = append(attrs, a)
-		}
+		attrs = append(attrs, a)
 	}
 	slices.Sort(attrs)
-	return code, attrs, nil
+	return code, slices.Compact(attrs), nil
 }
 
 // domainValue normalizes the domain of a full:, domain: or *-prefixed rule:
 // lowercase, without a trailing dot, with internationalized labels in their
 // xn-- form, and nothing that cannot be part of a host name.
 func domainValue(value string) (string, error) {
-	if !utf8.ValidString(value) {
-		return "", errNotHost
-	}
-	// Checked as written, before the xn-- form hides what it encodes.
-	host := foldHost(strings.TrimSpace(value))
-	switch {
-	case host == "":
+	value = strings.TrimSpace(value)
+	if value == "" {
 		return "", errEmptyValue
-	case strings.ContainsAny(host, "/?#@:%*[]") || hasSpace(host):
-		return "", errNotHost
-	case host[0] == '.' || host[len(host)-1] == '.' || strings.Contains(host, ".."):
-		return "", errors.New("an empty label in a domain")
-	case host[0] == ';':
-		// No host starts so, and a rule written so is a comment.
+	}
+	host, ok := normalHost(value)
+	if !ok {
 		return "", errNotHost
 	}
 	if _, err := netip.ParseAddr(host); err == nil {
@@ -758,26 +763,32 @@ func domainValue(value string) (string, error) {
 		// would ever match it.
 		return "", fmt.Errorf("an IPv4 address in a legacy form, which matches as %v; write that", ip)
 	}
-	// Names travel as ASCII, as geosite files hold them: an internationalized
-	// name matches in its xn-- form, as normalHost gives it.
-	ascii, ok := asciiHost(host)
-	if !ok {
-		return "", errNotHost
-	}
-	return ascii, nil
+	return host, nil
 }
 
 // keywordValue normalizes the text of a keyword: or dotless: rule, which is
 // matched as given, lowercase.
 func keywordValue(value string) (string, error) {
-	text := strings.ToLower(strings.TrimSpace(value))
+	text := strings.TrimSpace(value)
+	if !isASCII(text) {
+		if !utf8.ValidString(text) {
+			return "", errNotHost
+		}
+		text = strings.Map(foldDot, text)
+	}
+	text = strings.ToLower(text)
 	switch {
 	case text == "":
 		return "", errEmptyValue
-	case hasSpace(text):
-		return "", errors.New("spaces in a keyword")
+	case hasSpace(text) || strings.ContainsAny(text, ":："):
+		return "", errors.New("space or delimiter in keyword")
 	case !isASCII(text):
-		return "", errNonASCII
+		// Preserve leading and trailing dots, which constrain a substring match.
+		name, ok := asciiHost(text)
+		if !ok || !validName(strings.Trim(name, ".")) {
+			return "", errNotHost
+		}
+		return name, nil
 	}
 	return text, nil
 }
@@ -813,8 +824,7 @@ func parseIPv4Wildcard(s string) (netip.Prefix, bool, error) {
 		}
 		v, err := strconv.ParseUint(part, 10, 8)
 		if err != nil {
-			// Not an address: a domain such as example.* is not supported.
-			return netip.Prefix{}, false, nil //nolint:nilerr // not an address, which is no error
+			return netip.Prefix{}, true, errWildcard
 		}
 		octets[i] = byte(v)
 		fixed++

@@ -59,7 +59,7 @@ func (r RefreshResult) Changed() bool {
 	return len(r.Replaced) > 0 || len(r.Failed) > 0
 }
 
-// RefreshLives checks the files that g has read, as Check does, and
+// RefreshLives checks the currently tracked files, as Check does, and
 // refreshes, as Live.Refresh does, every Live compiled with g whose files may
 // have changed since it last compiled or checked them, so that a program with
 // many Lives, such as one per user, checks each file once rather than once
@@ -103,8 +103,10 @@ func geoCauses(err error) []error {
 		return []error{err}
 	}
 	var causes []error
-	for _, e := range errs.Filter(ErrGeoData) {
-		causes = append(causes, e.Err)
+	for _, e := range errs {
+		if errors.Is(e, errFileDependency) {
+			causes = append(causes, e.Err)
+		}
 	}
 	return causes
 }

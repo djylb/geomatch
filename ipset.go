@@ -3,9 +3,22 @@ package geomatch
 import (
 	"cmp"
 	"encoding/binary"
+	"math/bits"
 	"net/netip"
 	"slices"
 )
+
+// This file is the canonical source for standalone prefix and interval arithmetic.
+// Dependency-isolated modules can generate copies with the vectors in ipset_test.go.
+
+// normalPrefix masks p and writes an IPv4-mapped prefix as IPv4.
+func normalPrefix(p netip.Prefix) netip.Prefix {
+	addr, bits := p.Addr().WithZone(""), p.Bits()
+	if addr.Is4In6() && bits >= 96 {
+		addr, bits = addr.Unmap(), bits-96
+	}
+	return netip.PrefixFrom(addr, bits).Masked()
+}
 
 // ipSet is a set of IP addresses stored as sorted, disjoint ranges, one list
 // per family, so that a lookup is a binary search. IPv4-mapped IPv6 addresses
@@ -68,10 +81,8 @@ type ipSetBuilder struct {
 
 // addPrefix adds p, which must be valid.
 func (b *ipSetBuilder) addPrefix(p netip.Prefix) {
-	addr, bits := p.Addr().WithZone(""), p.Bits()
-	if addr.Is4In6() && bits >= 96 {
-		addr, bits = addr.Unmap(), bits-96
-	}
+	p = normalPrefix(p)
+	addr, bits := p.Addr(), p.Bits()
 	if addr.Is4() {
 		v4 := addr.As4()
 		v := binary.BigEndian.Uint32(v4[:])
@@ -169,4 +180,55 @@ func mergeIPSets(sets []*ipSet) *ipSet {
 		b.v6 = append(b.v6, s.v6...)
 	}
 	return b.build()
+}
+
+// rangePrefixes appends the CIDR prefixes that cover first to last exactly,
+// at most two for each prefix length.
+func rangePrefixes(first, last netip.Addr, out []netip.Prefix) []netip.Prefix {
+	lo, hi, n := u128From(first), u128From(last), 128
+	if first.Is4() {
+		n = 32
+	}
+	for {
+		// The largest block that starts at lo and ends within hi.
+		size := min(trailingZeros128(lo, n), n)
+		for size > 0 && blockEnd(lo, size).cmp(hi) > 0 {
+			size--
+		}
+		out = append(out, netip.PrefixFrom(addrOf(lo, n), n-size))
+		end := blockEnd(lo, size)
+		if end.cmp(hi) >= 0 {
+			return out
+		}
+		lo, _ = end.addOne()
+	}
+}
+
+// trailingZeros128 returns the trailing zero bits of v, an address of n bits.
+func trailingZeros128(v u128, n int) int {
+	if v.lo != 0 {
+		return bits.TrailingZeros64(v.lo)
+	}
+	if v.hi != 0 {
+		return 64 + bits.TrailingZeros64(v.hi)
+	}
+	return n
+}
+
+// blockEnd returns the last address of the block of 2^size addresses at lo.
+func blockEnd(lo u128, size int) u128 {
+	m := hostMask128(128 - size)
+	return u128{lo.hi | m.hi, lo.lo | m.lo}
+}
+
+func addrOf(v u128, n int) netip.Addr {
+	if n == 32 {
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], uint32(v.lo&0xffffffff))
+		return netip.AddrFrom4(b)
+	}
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[:8], v.hi)
+	binary.BigEndian.PutUint64(b[8:], v.lo)
+	return netip.AddrFrom16(b)
 }

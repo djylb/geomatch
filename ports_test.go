@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -39,8 +40,8 @@ func TestPortSyntax(t *testing.T) {
 		"host:443,80,81-90,85":            "host:80-90,443",
 		"host: 80 , 443":                  "host:80,443",
 		"host:0080":                       "host:80",
-		"host:0-65535":                    "host",
-		"host:0-100,101-65535":            "host",
+		"host:0-65535":                    "host:0-65535",
+		"host:0-100,101-65535":            "host:0-65535",
 		"domain:Example.com:443":          "domain:example.com:443",
 		"full:a.b:1":                      "full:a.b:1",
 		"keyword:ads:80":                  "keyword:ads:80",
@@ -397,59 +398,6 @@ func TestQueryPort(t *testing.T) {
 	}
 }
 
-func TestRangePrefixes(t *testing.T) {
-	rng := rand.New(rand.NewPCG(3, 4))
-	for range 2000 {
-		var a, b netip.Addr
-		if rng.IntN(2) == 0 {
-			a = netip.AddrFrom4([4]byte{10, 0, byte(rng.IntN(4)), byte(rng.IntN(256))})
-			b = netip.AddrFrom4([4]byte{10, 0, byte(rng.IntN(4)), byte(rng.IntN(256))})
-		} else {
-			a = netip.AddrFrom16([16]byte{0x20, 1, 15: byte(rng.IntN(256)), 14: byte(rng.IntN(2))})
-			b = netip.AddrFrom16([16]byte{0x20, 1, 15: byte(rng.IntN(256)), 14: byte(rng.IntN(2))})
-		}
-		if b.Less(a) {
-			a, b = b, a
-		}
-		ps := rangePrefixes(a, b, nil)
-		if len(ps) > 2*a.BitLen() {
-			t.Fatalf("%v-%v: %d prefixes", a, b, len(ps))
-		}
-		// Contiguous, in order, from a to b.
-		next := a
-		for _, p := range ps {
-			if p.Addr() != next || p != p.Masked() {
-				t.Fatalf("%v-%v: %v", a, b, ps)
-			}
-			last := lastAddr(p)
-			next = last.Next()
-			if last == b && p != ps[len(ps)-1] {
-				t.Fatalf("%v-%v: %v", a, b, ps)
-			}
-		}
-		if lastAddr(ps[len(ps)-1]) != b {
-			t.Fatalf("%v-%v: %v", a, b, ps)
-		}
-	}
-	all := rangePrefixes(netip.IPv6Unspecified(), netip.MustParseAddr("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), nil)
-	if len(all) != 1 || all[0].Bits() != 0 {
-		t.Errorf("whole IPv6 = %v", all)
-	}
-	all4 := rangePrefixes(netip.IPv4Unspecified(), netip.MustParseAddr("255.255.255.255"), nil)
-	if len(all4) != 1 || all4[0] != netip.MustParsePrefix("0.0.0.0/0") {
-		t.Errorf("whole IPv4 = %v", all4)
-	}
-}
-
-func lastAddr(p netip.Prefix) netip.Addr {
-	b := p.Addr().AsSlice()
-	for i := p.Bits(); i < len(b)*8; i++ {
-		b[i/8] |= 0x80 >> (i % 8)
-	}
-	a, _ := netip.AddrFromSlice(b)
-	return a
-}
-
 // TestPortIndexAgrees compares the port index and the Find index with
 // trying the rules in order, on random rules with ports, and the fallback
 // of the port index with its intervals.
@@ -509,7 +457,7 @@ func TestPortIndexAgrees(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Compile(%q): %v", rules, err)
 		}
-		m.once.Do(m.buildExplain)
+
 		for range 60 {
 			var tg target
 			if rng.IntN(2) == 0 {
@@ -573,10 +521,15 @@ func FuzzPortRule(f *testing.F) {
 		f.Add(s, "a.b:443")
 	}
 	f.Fuzz(func(t *testing.T, rule, addr string) {
-		// Rules find ports where queries do.
-		scheme, port, off := portText(rule)
-		if _, want := hostPortOf(rule); portField(scheme, port) != want || off < 0 || off > len(rule) || port != "" && rule[off:off+len(port)] != port {
-			t.Fatalf("portText(%q) = %q at %d, hostPortOf finds %d", rule, port, off, want)
+		// Construct an authority with a known port independently of the parser.
+		number := len(rule) % 65536
+		u := url.URL{Scheme: "https", Host: net.JoinHostPort("sample", strconv.Itoa(number)), Path: "/" + addr}
+		if _, port := hostPortOf(u.String()); port != int32(number)+1 {
+			t.Fatalf("port = %d, want %d", port, number)
+		}
+		pr, e := ParseRule(u.String())
+		if len(u.String()) <= (Limits{}).ruleLen() && (e != nil || len(pr.Ports) != 1 || pr.Ports[0] != (PortRange{uint16(number), uint16(number)})) {
+			t.Fatalf("URL ports = %v, %v", pr.Ports, e)
 		}
 		r, err := ParseRule(rule)
 		if err != nil {
@@ -591,7 +544,7 @@ func FuzzPortRule(f *testing.F) {
 		if err != nil || !reflect.DeepEqual(back, r) {
 			t.Fatalf("round trip of %q: %+v -> %q -> %+v, %v", rule, r, r.String(), back, err)
 		}
-		m, err := CompileRules([]Rule{r, {Kind: RuleKeyword, Value: "zz", Ports: []PortRange{{1, 9}}}})
+		m, err := fuzzCompiler().CompileRules([]Rule{r, {Kind: RuleKeyword, Value: "zz", Ports: []PortRange{{1, 9}}}})
 		if err != nil && !errors.Is(err, ErrGeoData) {
 			t.Fatalf("CompileRules(%v) = %v", r, err)
 		}

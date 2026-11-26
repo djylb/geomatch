@@ -2,23 +2,22 @@ package geomatch
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 )
 
 type builder struct {
-	parent   *builder // of a builder of the rules of some ports: the one it serves
-	geo      *GeoData // nil until a geo rule needs one, without a GeoData
-	view     view     // the files of the GeoData, read once
-	ips      ipSetBuilder
-	geoIPs   []*ipSet
-	inverse  []*ipSet
-	domains  domainSet
-	sites    []*domainSet
-	ipRules  int
-	domRules int
-	probes   []probe
-	sources  []source
+	geo        *GeoData // nil until a geo rule needs one, without a GeoData
+	view       view     // the files of the GeoData, read once
+	ips        ipSetBuilder
+	geoIPs     []*ipSet
+	inverse    []*ipSet
+	domains    domainSet
+	sites      []*domainSet
+	ipRules    int
+	domRules   int
+	probes     []probe
+	sourceKeys map[fileKey]bool
+	sources    []source
 
 	// The rules with ports: one builder for each set of ports, by its
 	// text, in the order first used, and one of them all.
@@ -42,10 +41,6 @@ func newBuilder(geo *GeoData) *builder {
 // its own, without files, which indexes the files that ext: rules name by
 // absolute paths, and with which the Matcher reports them Stale.
 func (c *builder) geoData() *GeoData {
-	if c.parent != nil {
-		c.geo = c.parent.geoData()
-		return c.geo
-	}
 	if c.geo == nil {
 		c.geo = &GeoData{}
 	}
@@ -89,20 +84,42 @@ func (c *builder) finish() *Matcher {
 		}
 		m.ports = newPortIndex(groups, all)
 	}
+	if len(m.probes) > 0 {
+		m.explain = newExplainIndex(m.probes)
+	}
 	return m
 }
 
 // add compiles a parsed rule.
-func (c *builder) add(r Rule) error {
-	var p probe
-	var err error
-	if len(r.Ports) == 0 {
-		p, err = c.compile(r)
-	} else {
-		p, err = c.addPorted(r)
+func (c *builder) add(r Rule, re *hostRegexp) error {
+	ports := r.Ports
+	if r.Kind != RulePort && len(ports) == 1 && ports[0] == (PortRange{0, 65535}) {
+		ports = nil
 	}
-	if err != nil {
-		return err
+	p := probe{rule: r, ports: ports}
+	switch r.Kind {
+	case RuleGeoIP, RuleGeoSite, RuleExt:
+		geo, site, src, err := c.geoData().compiledRule(c.view, r)
+		c.addSource(src)
+		if err != nil {
+			if !errors.Is(err, ErrInvalidRule) {
+				err = withClass(err, ErrGeoData)
+			}
+			return withClass(err, errFileDependency)
+		}
+		p.geo, p.site = geo, site
+	case RuleRegexp:
+		p.re = re
+	case RulePort:
+		if len(r.Ports) == 0 {
+			return ErrInvalidRule
+		}
+	default: // Other kinds need no external data or compiled expression.
+	}
+	if len(p.ports) > 0 {
+		c.addPorted(p)
+	} else {
+		c.install(p)
 	}
 	switch {
 	case r.Kind == RulePort:
@@ -119,7 +136,8 @@ func (c *builder) add(r Rule) error {
 
 // addPorted compiles a rule with ports into the builder of its ports, and
 // of all of them.
-func (c *builder) addPorted(r Rule) (probe, error) {
+func (c *builder) addPorted(p probe) {
+	r := p.rule
 	key := portsText(r.Ports)
 	i, ok := c.groups[key]
 	if !ok {
@@ -128,33 +146,19 @@ func (c *builder) addPorted(r Rule) (probe, error) {
 		}
 		i = len(c.groupList)
 		c.groups[key] = i
-		c.groupList = append(c.groupList, portBuilder{ports: r.Ports, b: &builder{parent: c, geo: c.geo, view: c.view}})
+		c.groupList = append(c.groupList, portBuilder{ports: r.Ports, b: &builder{geo: c.geo, view: c.view}})
 		if c.allPorted == nil {
-			c.allPorted = &builder{parent: c, geo: c.geo, view: c.view}
+			c.allPorted = &builder{geo: c.geo, view: c.view}
 		}
 	}
-	base := r
-	base.Ports = nil
-	p, err := c.groupList[i].b.compile(base)
-	if err != nil {
-		if !ok {
-			// No rule for the group: drop it.
-			delete(c.groups, key)
-			c.groupList = c.groupList[:i]
-		}
-		return probe{}, err
-	}
-	if _, err := c.allPorted.compile(base); err != nil {
-		return probe{}, err // compiled once already, so not expected
-	}
+	c.groupList[i].b.geo, c.allPorted.geo = c.geo, c.geo
+	c.groupList[i].b.install(p)
+	c.allPorted.install(p)
 	c.portRules++
-	p.rule, p.ports = r, slices.Clone(r.Ports)
-	return p, nil
 }
 
-// compile compiles a rule into the sets of c and returns its probe.
-func (c *builder) compile(r Rule) (probe, error) {
-	p := probe{rule: r}
+func (c *builder) install(p probe) {
+	r := p.rule
 	switch r.Kind {
 	case RuleIP:
 		if r.Last.IsValid() {
@@ -163,27 +167,17 @@ func (c *builder) compile(r Rule) (probe, error) {
 			c.ips.addPrefix(r.Prefix)
 		}
 	case RuleGeoIP, RuleGeoSite, RuleExt:
-		geo, site, src, err := c.geoData().compiledRule(c.view, r)
-		c.addSource(src)
-		if err != nil {
-			return probe{}, withClass(err, ErrGeoData)
-		}
-		if geo != nil {
-			c.addGeoIPSet(geo, r.Negate)
+		if p.geo != nil {
+			c.addGeoIPSet(p.geo, r.Negate)
 		} else {
-			c.addSiteSet(site)
+			c.addSiteSet(p.site)
 		}
-		p.geo, p.site = geo, site
 	case RuleFull, RuleDomain, RuleSubdomain:
 		c.domains.addName(r.Value, nameFlags(r.Kind))
 	case RuleKeyword:
 		c.domains.addKeyword(r.Value)
 	case RuleRegexp:
-		re, err := c.domains.addRegexp(r.Value)
-		if err != nil {
-			return probe{}, withClass(err, ErrInvalidRule)
-		}
-		p.re = re
+		c.domains.addCompiledRegexp(p.re)
 	case RuleDotless:
 		if r.Value == "" {
 			c.domains.dotlessAny = true
@@ -191,27 +185,19 @@ func (c *builder) compile(r Rule) (probe, error) {
 			c.domains.dotless = append(c.domains.dotless, r.Value)
 		}
 	case RulePort:
-		if c.parent == nil {
-			// Built only into the Matchers of ports, so that a Matcher's
-			// own sets stay as they are.
-			return probe{}, withClass(errors.New("a port rule without ports"), ErrInvalidRule)
-		}
 		c.anyAddr = true
-	default:
-		return probe{}, withClass(fmt.Errorf("unknown rule kind %d", r.Kind), ErrInvalidRule)
 	}
-	return p, nil
 }
 
 // addSource records a geodata file that a rule read, or failed to.
 func (c *builder) addSource(src *source) {
-	if c.parent != nil {
-		c.parent.addSource(src)
+	if src == nil || c.sourceKeys[src.key] {
 		return
 	}
-	if src == nil || slices.ContainsFunc(c.sources, func(s source) bool { return s.name == src.name }) {
-		return
+	if c.sourceKeys == nil {
+		c.sourceKeys = make(map[fileKey]bool)
 	}
+	c.sourceKeys[src.key] = true
 	c.sources = append(c.sources, *src)
 }
 

@@ -1,6 +1,9 @@
 package geomatch
 
-import "math/bits"
+import (
+	"math/bits"
+	"strings"
+)
 
 // Flags of the names in a domainTable.
 const (
@@ -25,12 +28,12 @@ func rollHash(s string) uint64 {
 // their rolling hash. Names are stored back to back in one buffer, so the
 // table takes a few bytes per name beyond the names themselves.
 type domainTable struct {
-	slots []uint64 // the hash's upper half and the name's index+1; 0 is empty
-	shift uint     // 64 - log2(len(slots))
-	data  []byte   // the names, back to back
-	ends  []uint32 // the end of each name in data
-	flags []uint8  // nameExact and nameSub of each name
-	sub   bool     // some name has nameSub
+	slots []int   // index + 1; zero is empty
+	shift uint    // 64 - log2(len(slots))
+	data  string  // the names, back to back
+	ends  []int   // the end of each name in data
+	flags []uint8 // nameExact and nameSub of each name
+	sub   bool    // some name has nameSub
 }
 
 // newDomainTable builds a table of names, each with its flags.
@@ -40,14 +43,15 @@ func newDomainTable(names map[string]uint8) *domainTable {
 	}
 	size := 1 << max(bits.Len(uint(len(names))*2), 3) // load factor at most 1/2
 	t := &domainTable{
-		slots: make([]uint64, size),
+		slots: make([]int, size),
 		shift: uint(64 - bits.TrailingZeros(uint(size))),
-		ends:  make([]uint32, 0, len(names)),
+		ends:  make([]int, 0, len(names)),
 		flags: make([]uint8, 0, len(names)),
 	}
+	var data strings.Builder
 	for name, f := range names {
-		t.data = append(t.data, name...)
-		t.ends = append(t.ends, uint32(len(t.data))) //nolint:gosec // the names of a geodata file, which is far below 4 GiB
+		data.WriteString(name)
+		t.ends = append(t.ends, data.Len())
 		t.flags = append(t.flags, f)
 		t.sub = t.sub || f&nameSub != 0
 		h := rollHash(name)
@@ -55,8 +59,9 @@ func newDomainTable(names map[string]uint8) *domainTable {
 		for t.slots[i] != 0 {
 			i = (i + 1) & (nonNeg(len(t.slots)) - 1)
 		}
-		t.slots[i] = h&^0xffffffff | uint64(len(t.ends))
+		t.slots[i] = len(t.ends)
 	}
+	t.data = data.String()
 	return t
 }
 
@@ -72,15 +77,12 @@ func (t *domainTable) lookup(h uint64, name string) uint8 {
 		if slot == 0 {
 			return 0
 		}
-		if slot&^0xffffffff != h&^0xffffffff {
-			continue
-		}
-		n := uint32(slot&0xffffffff) - 1
-		start := uint32(0)
+		n := slot - 1
+		start := 0
 		if n > 0 {
 			start = t.ends[n-1]
 		}
-		if string(t.data[start:t.ends[n]]) == name {
+		if strings.EqualFold(t.data[start:t.ends[n]], name) {
 			return t.flags[n]
 		}
 	}
@@ -92,7 +94,7 @@ func (t *domainTable) lookup(h uint64, name string) uint8 {
 func (t *domainTable) match(host string) bool {
 	var h uint64
 	for i := len(host) - 1; i >= 0; i-- {
-		c := host[i]
+		c := foldByte(host[i])
 		if c == '.' && t.sub && t.lookup(h, host[i+1:])&nameSub != 0 {
 			return true
 		}

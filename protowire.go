@@ -2,7 +2,6 @@ package geomatch
 
 import (
 	"encoding/binary"
-	"math"
 )
 
 // errProto reports a malformed protobuf message in a geodata file.
@@ -30,7 +29,7 @@ func (r *protoReader) next() (num uint64, typ int, ok bool) {
 		return 0, 0, false
 	}
 	tag, n := binary.Uvarint(r.b)
-	if n <= 0 || tag>>3 == 0 {
+	if n <= 0 || tag>>3 == 0 || tag>>3 >= 1<<29 {
 		r.err = errProto
 		return 0, 0, false
 	}
@@ -83,21 +82,25 @@ func (r *protoReader) skip(typ int) {
 	}
 }
 
-// fieldBytes returns the first length-delimited field num of msg, if any.
-func fieldBytes(msg []byte, num uint64) ([]byte, bool) {
+// fieldBytes returns the last length-delimited field num of msg, if any,
+// validating the complete message.
+func fieldBytes(msg []byte, num uint64) ([]byte, bool, error) {
 	r := protoReader{b: msg}
+	var value []byte
+	var found bool
 	for {
-		n, typ, ok := r.next()
+		n, t, ok := r.next()
 		if !ok {
-			return nil, false
+			return value, found, r.err
 		}
-		if n == num && typ == wireBytes {
-			v := r.bytes()
-			return v, r.err == nil
+		if n == num {
+			if t != wireBytes {
+				return nil, false, errProto
+			}
+			value = r.bytes()
+			found = true
+		} else {
+			r.skip(t)
 		}
-		r.skip(typ)
 	}
 }
-
-// maxRecord bounds the size of one geodata record read into memory.
-const maxRecord = math.MaxInt32

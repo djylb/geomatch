@@ -1,6 +1,7 @@
 package geomatch
 
 import (
+	"errors"
 	"math/rand/v2"
 	"os"
 	"regexp"
@@ -26,7 +27,7 @@ func TestLiteralIndexAgainstContains(t *testing.T) {
 		for range 50 {
 			text := word(r.IntN(20))
 			found := make([]bool, len(lits))
-			x.scan(text, func(id int32) bool {
+			x.scan(text, func(id int32, _ int) bool {
 				found[id] = true
 				return false
 			})
@@ -54,7 +55,12 @@ func TestRequiredLiteral(t *testing.T) {
 		`a|b`:                                  "",
 		`(`:                                    "",
 	} {
-		if got := requiredLiteral(pattern); got != want {
+		re, err := parseHostRegexp(pattern, true)
+		var got string
+		if err == nil {
+			got = re.literal
+		}
+		if got != want {
 			t.Errorf("requiredLiteral(%q) = %q, want %q", pattern, got, want)
 		}
 	}
@@ -70,6 +76,9 @@ func TestRegexpPrefilter(t *testing.T) {
 		g := NewGeoData(GeoFiles{Site: path})
 		for _, code := range []string{"geolocation-!cn", "cn", "google", "category-ads-all"} {
 			domains, err := g.LoadSite("", code)
+			if errors.Is(err, ErrCodeNotFound) {
+				continue
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,9 +94,11 @@ func TestRegexpPrefilter(t *testing.T) {
 	var d domainSet
 	all := make([]*regexp.Regexp, 0, len(patterns))
 	for _, p := range patterns {
-		if _, err := d.addRegexp(p); err != nil {
+		re, err := parseHostRegexp(p, true)
+		if err != nil {
 			t.Fatal(err)
 		}
+		d.addCompiledRegexp(re)
 		all = append(all, regexp.MustCompile("(?i)"+p))
 	}
 	d.finish()

@@ -11,7 +11,7 @@ import (
 
 // Compiler parses and compiles rules with settings: the geodata to read, the
 // rule kinds and ext: files to allow, and limits, for example for rules that
-// untrusted users write. The zero Compiler allows every rule, without limits,
+// untrusted users write. The zero Compiler allows every rule kind, uses default input budgets,
 // and reads no geodata, as the package's functions do. A Compiler may be
 // used concurrently, and holds no state between calls.
 //
@@ -54,6 +54,8 @@ type KindSet uint32
 // Sets of rule kinds. RuleExt, whose kind depends on its file, and
 // RulePort, which matches both, are in neither IPKinds nor DomainKinds.
 const (
+	// NoKinds disables every rule kind.
+	NoKinds KindSet = 1 << 31
 	// AllKinds holds every kind.
 	AllKinds KindSet = 1<<(RulePort+1) - 1<<RuleIP
 	// IPKinds holds the kinds that match IP addresses only, for rules about
@@ -66,26 +68,33 @@ const (
 	GeoKinds KindSet = 1<<RuleGeoIP | 1<<RuleGeoSite | 1<<RuleExt
 )
 
-// KindsOf returns the set of kinds. With none it returns the zero KindSet,
-// which stands for every kind.
+// KindsOf returns the listed kinds. An empty list returns NoKinds.
 func KindsOf(kinds ...RuleKind) KindSet {
 	var s KindSet
 	for _, k := range kinds {
-		s |= 1 << k
+		if k >= RuleIP && k <= RulePort {
+			s |= 1 << k
+		}
+	}
+	if s == 0 {
+		return NoKinds
 	}
 	return s
 }
 
 // Without returns s without kinds, as in AllKinds.Without(RuleRegexp); the
-// zero KindSet counts as AllKinds. Remove a set with &^, as in
-// AllKinds &^ GeoKinds. A KindSet left empty is the zero KindSet, which
-// holds every kind.
+// zero KindSet counts as AllKinds. Without returns NoKinds when the last
+// kind is removed. A raw &^ that clears the last bit yields zero and
+// enables all kinds. Use Without or NoKinds to disable all kinds.
 func (s KindSet) Without(kinds ...RuleKind) KindSet {
 	base := s
 	if base == 0 {
 		base = AllKinds
 	}
-	return base &^ KindsOf(kinds...)
+	if left := base &^ KindsOf(kinds...); left != 0 {
+		return left
+	}
+	return NoKinds
 }
 
 // String lists the kinds of s, as "ip, geoip"; the zero KindSet lists every
@@ -148,14 +157,15 @@ func (a ExtAccess) check(file string, v view) error {
 	}
 }
 
-// Limits bound the rules of one ParseRules or Compile call. Zero fields do
-// not limit.
+// Limits bound the input and accepted rules of one ParseRules or Compile call.
 type Limits struct {
-	// MaxRules bounds the number of rules, not counting empty rules,
-	// comments and rules skipped for other reasons.
+	// MaxLines bounds input entries including comments and invalid rules. The first excess index is reported once. Zero uses one million lines.
+	MaxLines int
+	// MaxRules counts successful parses in ParseRules and successful rules
+	// in Compile and CompileRules. Zero allows any count within MaxLines.
 	MaxRules int
 	// MaxRuleLen bounds the length of a rule in bytes, without surrounding
-	// spaces.
+	// spaces. Zero uses 64 KiB.
 	MaxRuleLen int
 	// MaxRegexps bounds the number of regexp: rules, which cost every
 	// query some time.
@@ -203,7 +213,7 @@ func CompileRules(rules []Rule) (*Matcher, error) { return Compiler{}.CompileRul
 func (c Compiler) ParseRule(s string) (Rule, error) {
 	r, err := c.reader(c.GeoData.view()).read(s)
 	if err != nil {
-		return Rule{}, &RuleError{Rule: trimRule(s), Err: err}
+		return Rule{}, c.ruleError(0, s, err)
 	}
 	return r, nil
 }
@@ -212,16 +222,23 @@ func (c Compiler) ParseRule(s string) (Rule, error) {
 func (c Compiler) ParseRules(rules []string) ([]Rule, error) {
 	rd := c.reader(c.GeoData.view())
 	var out []Rule
+	if rules != nil {
+		out = make([]Rule, 0)
+	}
 	var errs RuleErrors
-	for i, s := range rules {
+	n, overflow := c.inputCount(len(rules))
+	for i, s := range rules[:n] {
 		r, err := rd.read(s)
 		switch {
 		case errors.Is(err, errNoRule):
 		case err != nil:
-			errs = append(errs, &RuleError{Index: i, Rule: trimRule(s), Err: err})
+			errs = append(errs, c.ruleError(i, s, err))
 		default:
 			out = append(out, r)
 		}
+	}
+	if overflow != nil {
+		errs = append(errs, overflow)
 	}
 	return out, errs.err()
 }
@@ -231,6 +248,9 @@ func (c Compiler) ParseRules(rules []string) ([]Rule, error) {
 // configuration as it will be compiled. Empty rules and comments are
 // dropped, and invalid rules, which the error lists as ParseRules does.
 func (c Compiler) Normalize(rules []string) ([]string, error) {
+	if rules == nil {
+		return nil, nil
+	}
 	parsed, err := c.ParseRules(rules)
 	out := make([]string, 0, len(parsed))
 	seen := make(map[string]bool, len(parsed))
@@ -248,25 +268,52 @@ func (c Compiler) Compile(rules []string) (*Matcher, error) {
 	return c.compile(len(rules), func(rd *ruleReader, i int) (string, Rule, error) {
 		r, err := rd.read(rules[i])
 		return rules[i], r, err
-	}, false)
+	}, false, nil)
 }
 
 // CompileRules is the package's CompileRules with the settings of c.
 func (c Compiler) CompileRules(rules []Rule) (*Matcher, error) {
 	return c.compile(len(rules), func(rd *ruleReader, i int) (string, Rule, error) {
-		r, err := rd.readRule(rules[i])
-		return rules[i].String(), r, err
-	}, true)
+		return rd.structured(rules[i])
+	}, true, nil)
+}
+
+func (rd *ruleReader) structured(rule Rule) (string, Rule, error) {
+	text, err := rd.spelling(rule)
+	if err != nil {
+		return "", Rule{}, err
+	}
+	r, err := rd.readRule(rule, text)
+	return text, r, err
+}
+
+func (rd *ruleReader) spelling(rule Rule) (string, error) {
+	if err := rd.sizeRule(rule); err != nil {
+		return "", err
+	}
+	text := rule.String()
+	if len(text) > rd.c.Limits.ruleLen() {
+		return "", errRuleLimit
+	}
+	return text, nil
 }
 
 // compile compiles n rules, rule i read by read. Empty rules and comments
 // are skipped as written text, but are errors for parsed rules, whose
 // errors quote them as String writes them.
-func (c Compiler) compile(n int, read func(*ruleReader, int) (string, Rule, error), parsed bool) (*Matcher, error) {
+func (c Compiler) compile(n int, read func(*ruleReader, int) (string, Rule, error), parsed bool, requiredPrivate map[string]bool) (*Matcher, error) {
+	n, overflow := c.inputCount(n)
 	b := newBuilder(c.GeoData)
+	b.view.access = c.ExtFiles
+	b.view.batch = &fileBatch{opened: make(map[fileKey]openedFile), requiredPrivate: requiredPrivate}
+	defer b.view.batch.close()
 	// One probe per rule, sized once: growing a large list by append
 	// copies it again and again.
-	b.probes = make([]probe, 0, n)
+	capacity := n
+	if lim := c.Limits.MaxRules; lim > 0 {
+		capacity = min(capacity, lim)
+	}
+	b.probes = make([]probe, 0, capacity)
 	rd := c.reader(b.view)
 	var errs RuleErrors
 	for i := range n {
@@ -275,18 +322,26 @@ func (c Compiler) compile(n int, read func(*ruleReader, int) (string, Rule, erro
 			if errors.Is(err, errNoRule) {
 				continue
 			}
-			s = trimRule(s)
 		}
 		if err == nil {
-			err = b.add(r)
+			err = b.add(r, rd.regexp)
+			if err != nil {
+				rd.rules--
+				if r.Kind == RuleRegexp {
+					rd.regexps--
+				}
+			}
 		}
 		if err != nil {
-			errs = append(errs, &RuleError{Index: i, Rule: s, Err: err})
+			errs = append(errs, c.ruleError(i, s, err))
 		}
 	}
 	if len(b.probes) < cap(b.probes)/2 {
 		// Mostly comments or skipped rules: keep no room for them.
 		b.probes = slices.Clone(b.probes)
+	}
+	if overflow != nil {
+		errs = append(errs, overflow)
 	}
 	return b.finish(), errs.err()
 }
@@ -295,8 +350,9 @@ func (c Compiler) compile(n int, read func(*ruleReader, int) (string, Rule, erro
 type ruleReader struct {
 	c              *Compiler
 	view           view
-	plain          RuleKind // the kind of plain domains
-	plainErr       error    // of an invalid Compiler.PlainDomain
+	plain          RuleKind    // the kind of plain domains
+	regexp         *hostRegexp // compiled expression of the current input
+	plainErr       error       // of an invalid Compiler.PlainDomain
 	rules, regexps int
 }
 
@@ -315,15 +371,25 @@ func (c Compiler) reader(v view) *ruleReader {
 // read parses s and checks it against the settings. Its errors are
 // ErrInvalidRule, or errNoRule for an empty rule or a comment.
 func (rd *ruleReader) read(s string) (Rule, error) {
+	originalLen := len(s)
+	s = trimRule(s)
 	if isComment(s) {
 		return Rule{}, errNoRule
 	}
 	lim := &rd.c.Limits
-	if n := len(trimRule(s)); lim.MaxRuleLen > 0 && n > lim.MaxRuleLen {
-		return Rule{}, fmt.Errorf("%w: %d bytes, more than %d", ErrLimit, n, lim.MaxRuleLen)
+	if lim.MaxRules > 0 && rd.rules >= lim.MaxRules {
+		return Rule{}, fmt.Errorf("%w: more than %d rules", errRuleLimit, lim.MaxRules)
+	}
+
+	maxLen := lim.ruleLen()
+	if n := len(s); n > maxLen {
+		return Rule{}, ruleLengthError(n, maxLen)
 	}
 	if rd.plainErr != nil {
 		return Rule{}, rd.plainErr
+	}
+	if len(s) != originalLen {
+		s = strings.Clone(s)
 	}
 	r, err := parseRule(s, rd.plain)
 	if err != nil {
@@ -334,20 +400,69 @@ func (rd *ruleReader) read(s string) (Rule, error) {
 
 // readRule checks a parsed rule as read does its String form, which reads
 // as the same rule; it rejects first what String could not write so.
-func (rd *ruleReader) readRule(r Rule) (Rule, error) {
-	var err error
-	switch {
-	case r.Last.IsValid() && (r.Kind != RuleIP || !r.Prefix.IsSingleIP()):
-		err = errors.New("an address range that does not start at an address")
-	case len(r.Ports) > 0 && !portsAllowed(&r):
-		err = fmt.Errorf("ports on a %v rule", ruleKindText(&r))
-	case (r.Kind == RuleKeyword || r.Kind == RuleDotless) && strings.Contains(r.Value, ":"):
-		err = fmt.Errorf("%v text with a colon, which starts ports", r.Kind)
-	}
-	if err != nil {
+func (rd *ruleReader) readRule(r Rule, text string) (Rule, error) {
+	if err := r.validateFields(); err != nil {
 		return Rule{}, withClass(err, ErrInvalidRule)
 	}
-	return rd.read(r.String())
+	if err := checkPlainText(r, len(r.Ports) > 0); err != nil {
+		return Rule{}, withClass(err, ErrInvalidRule)
+	}
+	parsed, err := rd.read(text)
+	if err == nil && (parsed.Plain != r.Plain || !r.Plain && parsed.Kind != r.Kind) {
+		rd.rules--
+		return Rule{}, fmt.Errorf("%w: ambiguous rule spelling", ErrInvalidRule)
+	}
+	return parsed, err
+}
+
+func (r Rule) validateFields() error {
+	geo := r.Kind == RuleExt || r.Kind == RuleGeoIP || r.Kind == RuleGeoSite
+	domain := r.Kind >= RuleFull && r.Kind <= RuleDotless
+	switch {
+	case r.Kind < RuleIP || r.Kind > RulePort:
+		return fmt.Errorf("unknown kind %d", r.Kind)
+	case r.Prefix.IsValid() != (r.Kind == RuleIP):
+		return errors.New("invalid prefix for rule kind")
+	case r.Last.IsValid() && (r.Kind != RuleIP || !r.Prefix.IsSingleIP()):
+		return errors.New("an address range that does not start at an address")
+	case !domain && r.Value != "":
+		return errors.New("value on a non-domain rule")
+	case !geo && (r.File != "" || r.Code != "" || len(r.Attrs) > 0 || r.Negate):
+		return errors.New("geodata fields on another rule kind")
+	case r.Negate && r.Kind == RuleGeoSite || len(r.Attrs) > 0 && (r.Kind == RuleGeoIP || r.Negate):
+		return errors.New("incompatible geodata fields")
+	case strings.ContainsAny(r.Code, "@:："):
+		return errors.New("delimiter in geodata code")
+	case len(r.Ports) > 0 && !portsAllowed(&r):
+		return fmt.Errorf("ports on a %v rule", ruleKindText(&r))
+	case r.Plain && (r.Kind < RuleFull || r.Kind > RuleKeyword):
+		return errors.New("invalid plain rule kind")
+	case domain && r.Kind != RuleRegexp && strings.ContainsAny(r.Value, ":："):
+		return errors.New("port delimiter in value")
+	case r.Plain:
+		if _, err := domainValue(strings.TrimPrefix(r.Value, ".")); err != nil {
+			return err
+		}
+	}
+	if !r.Plain && (r.Kind == RuleFull || r.Kind == RuleDomain || r.Kind == RuleSubdomain) {
+		if _, err := domainValue(r.Value); err != nil {
+			return err
+		}
+	}
+	if geo && r.Kind != RuleGeoSite {
+		if err := checkGeoCode(r.Code); err != nil {
+			return err
+		}
+	}
+	if strings.Contains(r.File, "：") || strings.Contains(r.Value, "：") {
+		return errors.New("full-width delimiter in field")
+	}
+	for _, a := range r.Attrs {
+		if strings.ContainsAny(a, "@:：") {
+			return errors.New("delimiter in attribute")
+		}
+	}
+	return nil
 }
 
 // ruleKindText names the kind of r as its text starts.
@@ -372,16 +487,18 @@ func (rd *ruleReader) accept(r Rule) error {
 	}
 	if r.File != "" {
 		if err := c.ExtFiles.check(r.File, rd.view); err != nil {
-			return err
+			return withClass(err, errFileDependency)
 		}
-	}
-	if lim.MaxRules > 0 && rd.rules >= lim.MaxRules {
-		return fmt.Errorf("%w: more than %d rules", ErrLimit, lim.MaxRules)
 	}
 	if r.Kind == RuleRegexp {
 		if lim.MaxRegexps > 0 && rd.regexps >= lim.MaxRegexps {
-			return fmt.Errorf("%w: more than %d regexp: rules", ErrLimit, lim.MaxRegexps)
+			return fmt.Errorf("%w: more than %d regexp: rules", errRuleLimit, lim.MaxRegexps)
 		}
+		re, err := parseHostRegexp(r.Value, rd.view.batch != nil)
+		if err != nil {
+			return withClass(err, ErrInvalidRule)
+		}
+		rd.regexp = re
 		rd.regexps++
 	}
 	rd.rules++
@@ -393,5 +510,62 @@ func (rd *ruleReader) accept(r Rule) error {
 // a volume name, taking backslashes for separators.
 func localFile(name string) bool {
 	slashed := strings.ReplaceAll(name, `\`, "/")
-	return !strings.Contains(name, ":") && filepath.IsLocal(name) && filepath.IsLocal(slashed)
+	return !slices.Contains(strings.Split(slashed, "/"), "..") && !strings.Contains(name, ":") && filepath.IsLocal(name) && filepath.IsLocal(slashed)
+}
+
+// Avoid retaining an oversized input (including discarded surrounding space)
+// through its diagnostic. Oversized rules have an empty spelling.
+func (c Compiler) ruleError(i int, s string, err error) *RuleError {
+	s = trimRule(s)
+	if len(s) > c.Limits.ruleLen() {
+		s = ""
+	}
+	return &RuleError{Index: i, Rule: strings.Clone(s), Err: err}
+}
+
+func (c Compiler) inputCount(n int) (int, *RuleError) {
+	maxLines := c.Limits.MaxLines
+	if maxLines <= 0 {
+		maxLines = 1_000_000
+	}
+	if n > maxLines {
+		return maxLines, &RuleError{Index: maxLines, Err: fmt.Errorf("%w: more than %d input lines", errRuleLimit, maxLines)}
+	}
+	return n, nil
+}
+
+func (l Limits) ruleLen() int {
+	if l.MaxRuleLen > 0 {
+		return l.MaxRuleLen
+	}
+	return 64 << 10
+}
+
+func ruleLengthError(n, limit int) error {
+	return fmt.Errorf("%w: %d bytes, more than %d", errRuleLimit, n, limit)
+}
+
+// sizeRule bounds allocations needed to format a structured input. The final
+// spelling is checked by read, including separators and numeric ports.
+func (rd *ruleReader) sizeRule(r Rule) error {
+	budget := rd.c.Limits.ruleLen()
+	if rd.c.Limits.MaxRules > 0 && rd.rules >= rd.c.Limits.MaxRules {
+		return errRuleLimit
+	}
+	if len(r.Ports) > budget || len(r.Attrs) > budget {
+		return errRuleLimit
+	}
+	for _, v := range []string{r.Value, r.File, r.Code, r.Last.Zone()} {
+		if len(v) > budget {
+			return errRuleLimit
+		}
+		budget -= len(v)
+	}
+	for _, v := range r.Attrs {
+		if len(v) > budget {
+			return errRuleLimit
+		}
+		budget -= len(v)
+	}
+	return nil
 }

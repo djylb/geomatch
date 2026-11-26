@@ -22,7 +22,7 @@ const (
 )
 
 // Policy returns the Policy of mode m over rules: an allowlist, a denylist,
-// or for ModeOff and unknown modes one that allows everything. An allowlist
+// or for ModeOff one that allows everything. Unknown modes deny everything. An allowlist
 // with nil rules allows nothing.
 //
 //goland:noinspection GoMixedReceiverTypes
@@ -32,8 +32,10 @@ func (m Mode) Policy(rules MatcherSource) Policy {
 		return Policy{Allow: allowlist{rules}}
 	case ModeDenylist:
 		return Policy{Deny: rules}
-	default:
+	case ModeOff:
 		return Policy{}
+	default:
+		return Policy{Allow: matchNothing}
 	}
 }
 

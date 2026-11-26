@@ -22,9 +22,12 @@ var (
 	// ErrPortsDisabled is the cause of a rule that names ports when
 	// Compiler.NoPorts is set. It is an ErrInvalidRule.
 	ErrPortsDisabled = classed("ports not allowed", ErrInvalidRule)
-	// ErrLimit is the cause of a rule beyond Compiler.Limits. It is an
-	// ErrInvalidRule.
-	ErrLimit = classed("rule limit exceeded", ErrInvalidRule)
+	// ErrLimit identifies an exceeded rule or geodata resource budget.
+	ErrLimit     = errors.New("limit exceeded")
+	errRuleLimit = withClass(ErrLimit, ErrInvalidRule)
+	errGeoLimit  = withClass(ErrLimit, ErrGeoData)
+	// Tracks failures resolving a file-backed rule independently of its public error class.
+	errFileDependency = errors.New("file dependency failed")
 
 	// ErrGeoData is the cause of a valid rule whose geodata cannot be read:
 	// no file configured, a missing or malformed file, a missing code, or
@@ -74,7 +77,7 @@ type causeError struct {
 
 func (e *causeError) Error() string        { return e.err.Error() }
 func (e *causeError) Unwrap() error        { return e.err }
-func (e *causeError) Is(target error) bool { return target == e.class }
+func (e *causeError) Is(target error) bool { return errors.Is(e.class, target) }
 
 // withClass returns err marked as a cause of class, unless it already is.
 func withClass(err, class error) error {
@@ -90,8 +93,9 @@ type RuleError struct {
 	// Index is the position of the rule in the slice given to ParseRules or
 	// Compile.
 	Index int
-	Rule  string
-	Err   error
+	// Rule is the trimmed spelling, or empty when it exceeds MaxRuleLen.
+	Rule string
+	Err  error
 }
 
 // Error describes the rule and the cause, without Index, which RuleErrors

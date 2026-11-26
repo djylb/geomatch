@@ -6,15 +6,20 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 )
 
 // datFile is the index of one version of a file and the entries compiled
 // from it, which every Matcher compiled with the GeoData shares.
 type datFile struct {
-	info     fs.FileInfo
+	mu       sync.Mutex
+	info     *fileVersion
 	data     []byte               // the contents of a file without ReadAt
 	index    map[string]span      // by upper-case code
 	kinds    map[string]recKind   // of the codes read so far
@@ -46,16 +51,20 @@ func (f *datFile) read(handle geoFile, name, code string) ([]byte, error) {
 // as a geoip entry for a rule of kind, from the kind of the entry when f read
 // it before, or else from its record, which it returns.
 func (f *datFile) entryKind(handle geoFile, name, code string, kind int) (isIP bool, rec []byte, err error) {
+	f.mu.Lock()
 	k, known := f.kinds[code]
+	f.mu.Unlock()
 	if !known {
 		if rec, err = f.read(handle, name, code); err != nil {
 			return false, nil, err
 		}
 		k = recordKind(rec)
+		f.mu.Lock()
 		if f.kinds == nil {
 			f.kinds = make(map[string]recKind)
 		}
 		f.kinds[code] = k
+		f.mu.Unlock()
 	}
 	isIP, err = resolveKind(name, code, k, kind)
 	return isIP, rec, err
@@ -63,14 +72,14 @@ func (f *datFile) entryKind(handle geoFile, name, code string, kind int) (isIP b
 
 // readEntry decodes the entry for code of f, open as handle, as a geoip
 // entry or a geosite one, reading its record unless rec holds it.
-func (f *datFile) readEntry(handle geoFile, name, code string, isIP bool, rec []byte) (GeoIP, []Domain, error) {
+func (f *datFile) readEntry(handle geoFile, name, code string, isIP bool, rec []byte, visit domainVisitor) (GeoIP, error) {
 	if rec == nil {
 		var err error
 		if rec, err = f.read(handle, name, code); err != nil {
-			return GeoIP{}, nil, err
+			return GeoIP{}, err
 		}
 	}
-	return decodeRecord(name, code, rec, isIP)
+	return decodeRecord(name, code, rec, isIP, visit)
 }
 
 // readFull fills p from r at off. io.ReaderAt may report io.EOF along with
@@ -110,16 +119,18 @@ func resolveKind(name, code string, k recKind, kind int) (isIP bool, err error) 
 	}
 }
 
-func decodeRecord(name, code string, rec []byte, isIP bool) (geo GeoIP, domains []Domain, err error) {
+type domainVisitor func(Domain, *hostRegexp)
+
+func decodeRecord(name, code string, rec []byte, isIP bool, visit domainVisitor) (geo GeoIP, err error) {
 	if isIP {
 		geo, err = decodeGeoIP(rec)
 	} else {
-		domains, err = decodeGeoSite(rec)
+		err = decodeGeoSite(rec, visit)
 	}
 	if err != nil {
-		return GeoIP{}, nil, fmt.Errorf("%w: %s in %s", err, code, name)
+		return GeoIP{}, fmt.Errorf("%w: %s in %s", err, code, name)
 	}
-	return geo, domains, nil
+	return geo, nil
 }
 
 // geoFile is an open geodata file.
@@ -132,88 +143,105 @@ type nopCloser struct{ *bytes.Reader }
 
 func (nopCloser) Close() error { return nil }
 
-// sameVersion reports whether two stats describe the same version of a
-// file: the same size and time and, for stats of the operating system,
-// including those of an os.DirFS, the same file, so that one renamed over it
-// counts as new. os.SameFile reports a stat it cannot compare as different
-// even from itself.
-func sameVersion(a, b fs.FileInfo) bool {
-	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && (!os.SameFile(a, a) || os.SameFile(a, b))
+// fileVersion freezes metadata from a file handle. Custom FileInfo methods
+// run outside the registry lock. Native stats also carry OS identity.
+type fileVersion struct {
+	stat fs.FileInfo
+	size int64
+	mod  time.Time
+}
+
+func versionOf(fi fs.FileInfo) *fileVersion {
+	return &fileVersion{stat: fi, size: fi.Size(), mod: fi.ModTime()}
+}
+
+func sameVersion(a, b *fileVersion) bool {
+	return a.size == b.size && a.mod.Equal(b.mod) && (!os.SameFile(a.stat, a.stat) || os.SameFile(a.stat, b.stat))
 }
 
 // indexDat indexes a GeoIPList or GeoSiteList: a sequence of field 1
 // messages, each holding its code in field 1. Other fields are skipped, and
 // the first of several entries with one code wins. It reads the
 // start of every entry, and the whole entry only when its code is not there.
-func indexDat(r io.ReaderAt, size int64) (map[string]span, error) {
+func indexDat(r io.ReaderAt, size int64, limits GeoLimits) (map[string]span, error) {
+	limits = limits.defaults()
 	index := make(map[string]span)
-	buf := make([]byte, 512)
+	remaining := limits.MaxIndexBytes
+	var buf [512]byte
 	for off := int64(0); off < size; {
-		n, err := r.ReadAt(buf, off)
-		if n == 0 {
-			if err == nil || err == io.EOF {
-				err = errProto
-			}
+		num, typ, body, end, err := fileField(r, off, size, buf[:])
+		if err != nil {
 			return nil, err
 		}
-		head := protoReader{b: buf[:n]}
-		num, typ, ok := head.next()
-		if !ok {
-			return nil, errProto
-		}
-		if typ != wireBytes {
-			head.skip(typ)
-			if head.err != nil {
+		if num == 1 {
+			if typ != wireBytes {
 				return nil, errProto
 			}
-			off += int64(n - len(head.b))
-			continue
-		}
-		length := head.varint()
-		if head.err != nil || length > maxRecord {
-			return nil, errProto
-		}
-		body := off + int64(n-len(head.b))
-		if body+int64(length) > size {
-			return nil, errProto
-		}
-		if num == 1 {
-			code, err := recordCode(r, body, int64(length), head.b)
-			if err != nil {
-				return nil, err
+			if end-body > min(limits.MaxRecordBytes, int64(math.MaxInt)) {
+				return nil, fmt.Errorf("%w: geodata record size %d", errGeoLimit, end-body)
 			}
-			if key := upperASCII(code); key != "" {
-				if _, dup := index[key]; !dup {
-					index[key] = span{body, int64(length)}
+			for pos := body; pos < end; {
+				n, t, start, next, err := fileField(r, pos, end, buf[:])
+				if err != nil {
+					return nil, err
 				}
+				if n == 1 {
+					if t != wireBytes {
+						return nil, errProto
+					}
+					length := next - start
+					if length > limits.MaxIndexBytes {
+						return nil, fmt.Errorf("%w: geodata code index", errGeoLimit)
+					}
+					code := make([]byte, length)
+					if err := readFull(r, code, start); err != nil {
+						return nil, err
+					}
+					if key := upperASCII(string(code)); key != "" {
+						if _, ok := index[key]; !ok {
+							if length > remaining-64 {
+								return nil, fmt.Errorf("%w: geodata code index", errGeoLimit)
+							}
+							index[key] = span{body, end - body}
+							remaining -= length + 64
+						}
+					}
+					break
+				}
+				pos = next
 			}
 		}
-		off = body + int64(length)
+		off = end
 	}
 	return index, nil
 }
 
-// recordCode returns the code of the n-byte record at off, whose first bytes
-// are in head.
-func recordCode(r io.ReaderAt, off, n int64, head []byte) (string, error) {
-	head = head[:min(int64(len(head)), n)]
-	if code, ok := fieldBytes(head, 1); ok {
-		return string(code), nil
+// fileField locates a field without reading its length-delimited payload.
+func fileField(r io.ReaderAt, off, end int64, buf []byte) (num uint64, typ int, body, next int64, err error) {
+	head := buf[:min(end-off, int64(len(buf)))]
+	if err = readFull(r, head, off); err != nil {
+		return
 	}
-	if int64(len(head)) == n {
-		return "", nil // a record without a code
+	p := protoReader{b: head}
+	num, typ, _ = p.next()
+	var size uint64
+	if typ == wireBytes {
+		size = p.varint()
+	} else {
+		p.skip(typ)
 	}
-	rec := make([]byte, n)
-	if err := readFull(r, rec, off); err != nil {
-		return "", err
+	body = off + int64(len(head)-len(p.b))
+	if p.err != nil || size > math.MaxInt64 || int64(size) > end-body {
+		err = fmt.Errorf("%w: invalid field header or length at byte %d", errProto, off)
+		return
 	}
-	code, _ := fieldBytes(rec, 1)
-	return string(code), nil
+	next = body + int64(size)
+	return
 }
 
 // decodeGeoIP decodes a GeoIP message: code (1), CIDRs (2) and reverse_match
 // (3). Each CIDR holds the address bytes (1) and the prefix length (2);
-// invalid ones are left out.
+// malformed CIDRs invalidate the record.
 func decodeGeoIP(rec []byte) (GeoIP, error) {
 	var geo GeoIP
 	r := protoReader{b: rec}
@@ -226,9 +254,13 @@ func decodeGeoIP(rec []byte) (GeoIP, error) {
 		case num == 2 && typ == wireBytes:
 			if p, ok := decodeCIDR(r.bytes()); ok {
 				geo.Prefixes = append(geo.Prefixes, p)
+			} else {
+				return GeoIP{}, errProto
 			}
 		case num == 3 && typ == wireVarint:
 			geo.Inverse = r.varint() != 0
+		case num == 2 || num == 3 || num == 1 && typ != wireBytes:
+			return GeoIP{}, errProto
 		default:
 			r.skip(typ)
 		}
@@ -250,6 +282,8 @@ func decodeCIDR(msg []byte) (netip.Prefix, bool) {
 			ip = r.bytes()
 		case num == 2 && typ == wireVarint:
 			bits = r.varint()
+		case num == 1 || num == 2:
+			return netip.Prefix{}, false
 		default:
 			r.skip(typ)
 		}
@@ -263,25 +297,37 @@ func decodeCIDR(msg []byte) (netip.Prefix, bool) {
 
 // decodeGeoSite decodes a GeoSite message: code (1) and domains (2). Each
 // domain holds its type (1), value (2) and attributes (3), whose key is
-// field 1; unknown types, empty values and names that are not valid UTF-8 are
-// left out.
-func decodeGeoSite(rec []byte) ([]Domain, error) {
-	var domains []Domain
+// field 1. A malformed domain invalidates the record.
+func decodeGeoSite(rec []byte, visit domainVisitor) error {
 	r := protoReader{b: rec}
 	for {
 		num, typ, ok := r.next()
 		if !ok {
-			break
+			return r.err
 		}
-		if num != 2 || typ != wireBytes {
+		if (num == 1 || num == 2) && typ != wireBytes {
+			return errProto
+		}
+		if num != 2 {
 			r.skip(typ)
 			continue
 		}
-		if d, ok := decodeDomain(r.bytes()); ok {
-			domains = append(domains, d)
+		d, valid := decodeDomain(r.bytes())
+		if !valid {
+			return errProto
+		}
+		var re *hostRegexp
+		if d.Type == DomainRegexp {
+			var err error
+			re, err = parseHostRegexp(d.Value, true)
+			if err != nil {
+				return withClass(err, ErrGeoData)
+			}
+		}
+		if visit != nil {
+			visit(d, re)
 		}
 	}
-	return domains, r.err
 }
 
 func decodeDomain(msg []byte) (Domain, bool) {
@@ -303,33 +349,32 @@ func decodeDomain(msg []byte) (Domain, bool) {
 		case num == 2 && typ == wireBytes:
 			value = r.bytes()
 		case num == 3 && typ == wireBytes:
-			if key, ok := fieldBytes(r.bytes(), 1); ok && len(key) > 0 {
+			key, ok, err := fieldBytes(r.bytes(), 1)
+			if err != nil || !utf8.Valid(key) {
+				return Domain{}, false
+			}
+			if ok && len(key) > 0 {
 				d.Attrs = append(d.Attrs, lowerASCII(string(key)))
 			}
+		case num >= 1 && num <= 3:
+			return Domain{}, false
 		default:
 			r.skip(typ)
 		}
 	}
 	d.Value = strings.TrimSpace(string(value))
-	if r.err != nil || d.Value == "" {
+	if r.err != nil || !utf8.Valid(value) || d.Value == "" {
 		return Domain{}, false
 	}
+	var err error
 	switch d.Type {
 	case DomainRoot, DomainFull:
-		// In the form that queries match in, as rules are: an
-		// internationalized name in its xn-- form.
-		host, ok := normalHost(d.Value)
-		if !ok {
-			return Domain{}, false
-		}
-		d.Value = host
+		d.Value, err = domainValue(d.Value)
 	case DomainKeyword:
-		// A keyword is text, whose trailing dot, as in "google.", matters.
-		d.Value = strings.ToLower(d.Value)
+		d.Value, err = keywordValue(d.Value)
 	case DomainRegexp:
-		// A pattern, kept as written.
 	}
-	if d.Value == "" {
+	if err != nil {
 		return Domain{}, false
 	}
 	return d, true
@@ -352,11 +397,19 @@ func recordKind(rec []byte) recKind {
 			return recKind{isIP: true, certain: true}
 		case num == 2 && typ == wireBytes:
 			inner := protoReader{b: r.bytes()}
-			n, t, ok := inner.next()
-			if !ok {
-				continue
+			for {
+				n, t, found := inner.next()
+				if !found {
+					break
+				}
+				switch {
+				case n == 1 && t == wireBytes || n == 2 && t == wireVarint:
+					return recKind{isIP: true, certain: true}
+				case n == 1 && t == wireVarint || n == 2 && t == wireBytes:
+					return recKind{certain: true}
+				}
+				inner.skip(t)
 			}
-			return recKind{isIP: n == 1 && t == wireBytes || n == 2 && t == wireVarint, certain: true}
 		default:
 			r.skip(typ)
 		}

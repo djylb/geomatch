@@ -9,6 +9,9 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/fstest"
+	"testing/synctest"
+
 	"time"
 )
 
@@ -130,59 +133,67 @@ func TestLiveUpdate(t *testing.T) {
 }
 
 func TestLiveWatch(t *testing.T) {
-	geo, l := newTestLive(t, "geosite:google")
-	if err := l.Watch(context.Background(), 0, nil); err == nil {
-		t.Error("Watch accepted a zero interval")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	reports := make(chan bool, 10)
-	done := make(chan error)
-	go func() {
-		done <- l.Watch(ctx, time.Millisecond, func(replaced bool, err error) {
-			if err != nil {
-				t.Error(err)
-			}
-			reports <- replaced
-		})
-	}()
-	replaceFile(t, geo.Files().Site, encodeDat(datEntry{code: "GOOGLE", domains: []Domain{{Type: DomainRoot, Value: "new.test"}}}))
-	select {
-	case replaced := <-reports:
-		if !replaced || !l.Matcher().Match("new.test") {
-			t.Error("Watch did not replace the Matcher")
+	synctest.Test(t, func(t *testing.T) {
+		files := fstest.MapFS{"site": {Data: encodeDat(datEntry{code: "A", domains: []Domain{{Value: "old"}}})}}
+		l, err := NewLive(Compiler{GeoData: NewGeoData(GeoFiles{FS: files, Site: "site"})}, []string{"geosite:a"})
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Watch did not report")
-	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Errorf("Watch returned %v", err)
-	}
+		if err = l.Watch(t.Context(), 0, nil); err == nil {
+			t.Fatal("accepted zero interval")
+		}
+		files["site"] = &fstest.MapFile{Data: encodeDat(datEntry{code: "A", domains: []Domain{{Value: "new"}}}), ModTime: time.Unix(1, 0)}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		reports := make(chan bool, 1)
+		go func() {
+			done <- l.Watch(ctx, time.Millisecond, func(changed bool, e error) {
+				if e != nil {
+					t.Error(e)
+				}
+				select {
+				case reports <- changed:
+				case <-ctx.Done():
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancel()
+			if e := <-done; !errors.Is(e, context.Canceled) {
+				t.Error(e)
+			}
+		})
+		timeout := time.NewTimer(5 * time.Second)
+		defer timeout.Stop()
+		select {
+		case changed := <-reports:
+			if !changed || !l.Matcher().Match("new") {
+				t.Fatal("replacement not published")
+			}
+		case <-timeout.C:
+			t.Fatal("no Watch report")
+		}
+	})
 }
 
 func TestLiveConcurrent(t *testing.T) {
 	geo, l := newTestLive(t, "geoip:cn", "geosite:cn")
 	var wg sync.WaitGroup
-	stop := make(chan struct{})
+	queries := make(chan struct{})
+	t.Cleanup(func() { close(queries); wg.Wait() })
 	for range 4 {
 		wg.Go(func() {
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
+			for range queries {
 				m := l.Matcher()
 				Policy{Allow: m}.Decide("qq.com")
 				m.Match("1.2.3.4")
-				// Block briefly so that the updates run where goroutines are
-				// not preempted and file I/O waits for the event loop, as on
-				// js/wasm.
-				time.Sleep(10 * time.Microsecond)
 			}
 		})
 	}
 	for i := range 20 {
+		for range 4 {
+			queries <- struct{}{}
+		}
 		cidr := "1.2.3.0/24"
 		if i%2 == 1 {
 			cidr = "5.5.5.0/24"
@@ -195,8 +206,6 @@ func TestLiveConcurrent(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	close(stop)
-	wg.Wait()
 	if !l.Matcher().Match("5.5.5.5") {
 		t.Error("last update not in use")
 	}
@@ -384,6 +393,9 @@ func TestRefreshLivesAfterReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	geo.Reset()
+	if r := geo.RefreshLives(); r.Changed() {
+		t.Fatal("reset replaced unchanged data")
+	}
 	replaceFile(t, geo.Files().IP, encodeDat(datEntry{code: "CN", cidrs: []string{"7.7.7.0/24"}}))
 	if r := geo.RefreshLives(); len(r.Replaced) != 1 || !l.Matcher().Match("7.7.7.7") {
 		t.Fatalf("RefreshLives after Reset = %+v", r)
