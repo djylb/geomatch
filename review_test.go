@@ -101,8 +101,11 @@ func TestCompilePinsFile(t *testing.T) {
 		return fstest.MapFS{"site": {Data: data}}.Open(name)
 	})})
 	m, err := (Compiler{GeoData: geo}).Compile([]string{"geosite:a:5", "geosite:b:7", "geosite:b"})
-	if err != nil || count != 1 || len(m.Sources()) != 1 {
-		t.Fatal(count, err, m.Sources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sources := m.Sources(); count != 1 || len(sources) != 1 {
+		t.Fatalf("opened %d times, sources = %v", count, sources)
 	}
 	for _, addr := range []string{"first:5", "second:7", "second"} {
 		if _, ok := m.Find(addr); !ok || !m.Match(addr) {
@@ -153,8 +156,13 @@ func TestLiveOwnsPathError(t *testing.T) {
 	if !errors.Is(saved, syscall.EIO) {
 		t.Fatalf("saved error lost the syscall cause: %v", saved)
 	}
-	if e, ok := errors.AsType[*fs.PathError](saved); !ok || e == pathErr || !errors.Is(e.Err, syscall.EIO) {
+	e, ok := errors.AsType[*fs.PathError](saved)
+	if !ok || !errors.Is(e.Err, syscall.EIO) {
 		t.Fatalf("saved path error = %v", e)
+	}
+	e.Err = fs.ErrPermission
+	if !errors.Is(l.Err(), syscall.EIO) {
+		t.Fatal("editing the returned error changed the saved error")
 	}
 }
 
@@ -233,6 +241,9 @@ func TestGeoBudgetsAndWire(t *testing.T) {
 	}
 }
 
+// TestHostAndPortBoundaries checks host parsing, including a malformed HTTP URL.
+//
+//goland:noinspection HttpUrlsUsage
 func TestHostAndPortBoundaries(t *testing.T) {
 	name := strings.Join([]string{"Bücher", "test"}, ".")
 	u := url.URL{Scheme: "https", Host: strings.ReplaceAll(name, ".", "。")}
@@ -660,12 +671,18 @@ func TestSiteValueRules(t *testing.T) {
 		{"keyword:", "例子", name("例子"), DomainKeyword, true},
 		{"full:", strings.Join([]string{"127", "1"}, "."), "", DomainFull, false},
 	} {
-		m, e := Compile([]string{tc.prefix + tc.value})
+		m, ruleErr := Compile([]string{tc.prefix + tc.value})
 		data := encodeDat(datEntry{code: "A", domains: []Domain{{Type: tc.kind, Value: tc.value}}})
 		g := NewGeoData(GeoFiles{Site: "data", FS: fstest.MapFS{"data": {Data: data}}})
-		site, err := (Compiler{GeoData: g}).Compile([]string{"geosite:a"})
-		if (e == nil) != tc.ok || (err == nil) != tc.ok || tc.ok && (!m.Match(tc.host) || !site.Match(tc.host)) {
-			t.Error(tc, e, err)
+		site, siteErr := (Compiler{GeoData: g}).Compile([]string{"geosite:a"})
+		if ruleErr != nil || siteErr != nil {
+			if tc.ok || ruleErr == nil || siteErr == nil {
+				t.Error(tc, ruleErr, siteErr)
+			}
+			continue
+		}
+		if !tc.ok || !m.Match(tc.host) || !site.Match(tc.host) {
+			t.Error(tc, "unexpected match or successful compilation")
 		}
 	}
 }

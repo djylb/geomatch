@@ -360,8 +360,8 @@ func parseRangeAddr(s string, off int) (netip.Addr, error) {
 	return normalAddr(ip), nil
 }
 
-// withPorts sets the ports of r, written as text at byte off of the rule,
-// if has.
+// withPorts sets the ports of r when has is true. The port text starts at
+// byte off of the rule.
 func withPorts(r Rule, text string, has bool, off int) (Rule, error) {
 	if !has {
 		return r, nil

@@ -241,14 +241,15 @@ type regexpPage struct {
 }
 
 func (p *regexpPage) at(index int) *regexpPage {
-	for p.index > index {
-		if p.skip != nil && p.skip.index >= index {
-			p = p.skip
+	page := p
+	for page.index > index {
+		if page.skip != nil && page.skip.index >= index {
+			page = page.skip
 		} else {
-			p = p.prev
+			page = page.prev
 		}
 	}
-	return p
+	return page
 }
 
 func (p *regexpPage) slot(pc int) *regexpSlot {

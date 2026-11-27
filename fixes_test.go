@@ -17,6 +17,9 @@ import (
 
 // TestLegacyIPv4 checks that hosts in the legacy forms of IPv4, which system
 // resolvers read as addresses, are matched as those addresses.
+// The HTTP URL is a parser fixture and makes no network request.
+//
+//goland:noinspection HttpUrlsUsage
 func TestLegacyIPv4(t *testing.T) {
 	p := Policy{Deny: MustCompile([]string{"127.0.0.0/8", "geoip:private"})}
 	for _, addr := range []string{"127.1:80", "2130706433:80", "0x7f.1:80", "0177.0.0.1", "0x7F000001", "127.0.1", "0:80", "http://127.1/"} {
@@ -105,6 +108,9 @@ func TestEmptyAttribute(t *testing.T) {
 
 // TestHostOfBackslash checks that a backslash ends the host, as browsers
 // read it.
+// The HTTP URLs are parser fixtures and make no network requests.
+//
+//goland:noinspection HttpUrlsUsage
 func TestHostOfBackslash(t *testing.T) {
 	for in, want := range map[string]string{
 		`http://evil.com\@good.com/`: "evil.com",
@@ -273,6 +279,9 @@ func TestGeoSiteInternationalized(t *testing.T) {
 // TestQueryAllocs checks that queries of ASCII hosts and addresses, also in
 // the legacy forms of IPv4, allocate nothing, and internationalized names
 // little.
+// The HTTP URL is an allocation fixture and makes no network request.
+//
+//goland:noinspection HttpUrlsUsage
 func TestQueryAllocs(t *testing.T) {
 	m := MustCompile([]string{"10.0.0.0/8", "domain:example.com", "keyword:ads", `regexp:^foo[0-9]+\.test$`, "geoip:private"})
 	p := Policy{Allow: m}

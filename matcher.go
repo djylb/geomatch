@@ -301,6 +301,9 @@ type probe struct {
 
 // RuleView refers to an immutable compiled rule. A retained view keeps the compiled probes and their geodata alive.
 // Use Copy or String to keep one rule independently.
+//
+// RuleView values support text encoding in records such as Decision.
+// Text decoding uses a pointer to replace the destination view.
 type RuleView struct{ rule *Rule }
 
 // Kind reports the kind of the matched rule, or zero for the empty view.
@@ -337,6 +340,8 @@ func (v RuleView) MarshalText() ([]byte, error) {
 
 // UnmarshalText replaces the view with an independently parsed rule.
 // Other views of the same matched rule keep their original value.
+//
+//goland:noinspection GoMixedReceiverTypes
 func (v *RuleView) UnmarshalText(text []byte) error {
 	var r Rule
 	if err := r.UnmarshalText(text); err != nil {

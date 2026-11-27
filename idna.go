@@ -7,7 +7,7 @@ import (
 )
 
 // normalHost returns host in the form that rules and queries match in:
-// lowercase, with the full-width dots that IDNA reads as dots as dots,
+// lowercase, with IDNA dot variants replaced by ASCII dots,
 // without a trailing dot, and with every label that holds non-ASCII
 // characters in its xn-- form, as names travel in TLS and DNS and as geosite
 // files hold them. It reports false for a host that cannot be encoded, such

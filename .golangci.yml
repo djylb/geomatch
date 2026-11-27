@@ -68,6 +68,12 @@ linters:
       require-specific: true
   exclusions:
     rules:
+      # Checked on its own, as fieldalignment; what remains are
+      # pointer-byte reports, for which fields keep their order of
+      # meaning.
+      - linters:
+          - govet
+        text: '^fieldalignment: .* has [0-9]+ leading bytes of pointer data but optimal value is [0-9]+$'
       # Tests repeat their case names and rule texts, name Chinese domains
       # to test internationalized names, write map keys with the spaces
       # that the parsers trim, and have no need of strong random numbers

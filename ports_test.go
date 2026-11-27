@@ -183,6 +183,9 @@ func TestPortSyntaxErrors(t *testing.T) {
 	}
 }
 
+// TestPortMatch checks matching, including the different defaults for HTTP and HTTPS.
+//
+//goland:noinspection HttpUrlsUsage
 func TestPortMatch(t *testing.T) {
 	m := mustPorts(t, "example.com:443", "10.0.0.0/8:22,3389", "[2001:db8::/32]:1000-2000",
 		"10.1.0.1-10.1.0.50", "domain:any.test", "geoip:private:53")
@@ -363,6 +366,9 @@ func TestPortRuleValues(t *testing.T) {
 	}
 }
 
+// TestQueryPort checks parsing, including the default port of HTTP URLs.
+//
+//goland:noinspection HttpUrlsUsage
 func TestQueryPort(t *testing.T) {
 	for in, want := range map[string]int32{
 		"example.com":          portNone,

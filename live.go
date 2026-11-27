@@ -22,8 +22,8 @@ import (
 // them all with GeoData.RefreshLives or GeoData.WatchLives.
 //
 // Replace a geodata file by renaming a new file over it rather than by
-// writing it in place, so that a compile never reads a file half written
-// and the change is seen even if size and time stay the same.
+// writing it in place, so that compilation never reads a partially written
+// file and the change is seen even if size and time stay the same.
 //
 // The methods are safe for concurrent use.
 type Live struct {
@@ -166,8 +166,8 @@ func (l *Live) Matcher() *Matcher {
 	return matchNothing
 }
 
-// Err returns the error of the compile that gave the current Matcher: the
-// rules it skipped, or nil.
+// Err returns the compilation error stored with the current Matcher, or nil.
+// The error lists the rules that were skipped.
 func (l *Live) Err() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -197,7 +197,7 @@ func (l *Live) Rules() []string {
 // address rules into one sorted set and all domain rules into one table, so
 // a change rebuilds them whole either way, and geoip: and geosite: entries
 // are compiled once and shared through the GeoData. Parsing the rule text
-// again is a small share of a compile, which takes time and memory linear
+// again is a small share of compilation, which takes time and memory linear
 // in the number of rules, and a cache of parsed rules would hold a second
 // copy of every rule to save it.
 func (l *Live) Update(rules []string) error {
@@ -232,9 +232,9 @@ func (l *Live) recompileLocked() error {
 //
 // A rule that compiled before but whose new geodata cannot be read, such as
 // a file removed or replaced by a broken one, keeps the current Matcher:
-// Refresh returns false and the error of the new compile, and compiles again
-// once the files change again. Otherwise the error is that of the new
-// compile, as Err returns it, or nil.
+// Refresh returns false and the compilation error, and compiles again once
+// the files change. If Refresh installs a new Matcher, its error reports
+// the skipped rules, as Err does, or is nil if no rules were skipped.
 func (l *Live) Refresh() (bool, error) { return l.refresh(false) }
 
 // refresh is Refresh, which with checked compares the files with the

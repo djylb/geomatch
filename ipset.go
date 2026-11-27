@@ -13,11 +13,11 @@ import (
 
 // normalPrefix masks p and writes an IPv4-mapped prefix as IPv4.
 func normalPrefix(p netip.Prefix) netip.Prefix {
-	addr, bits := p.Addr().WithZone(""), p.Bits()
-	if addr.Is4In6() && bits >= 96 {
-		addr, bits = addr.Unmap(), bits-96
+	addr, length := p.Addr().WithZone(""), p.Bits()
+	if addr.Is4In6() && length >= 96 {
+		addr, length = addr.Unmap(), length-96
 	}
-	return netip.PrefixFrom(addr, bits).Masked()
+	return netip.PrefixFrom(addr, length).Masked()
 }
 
 // ipSet is a set of IP addresses stored as sorted, disjoint ranges, one list
@@ -82,18 +82,18 @@ type ipSetBuilder struct {
 // addPrefix adds p, which must be valid.
 func (b *ipSetBuilder) addPrefix(p netip.Prefix) {
 	p = normalPrefix(p)
-	addr, bits := p.Addr(), p.Bits()
+	addr, length := p.Addr(), p.Bits()
 	if addr.Is4() {
 		v4 := addr.As4()
 		v := binary.BigEndian.Uint32(v4[:])
 		mask := uint32(0)
-		if bits < 32 {
-			mask = ^uint32(0) >> bits
+		if length < 32 {
+			mask = ^uint32(0) >> length
 		}
 		b.v4 = append(b.v4, range4{v &^ mask, v | mask})
 		return
 	}
-	v, mask := u128From(addr), hostMask128(bits)
+	v, mask := u128From(addr), hostMask128(length)
 	b.v6 = append(b.v6, range6{u128{v.hi &^ mask.hi, v.lo &^ mask.lo}, u128{v.hi | mask.hi, v.lo | mask.lo}})
 }
 

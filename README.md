@@ -192,7 +192,7 @@ func (l Lists) Policy() (geomatch.Policy, error) {
 `Levels` apply policies of several levels, such as global, per-user,
 per-client and per-resource ones, in one of two ways:
 
-- By default every level must allow, so a level can only narrow what those
+- By default, every level must allow, so a level can only narrow what those
   before it allow: an administrator's global denylist binds every user.
 - With `FirstMatch` the first level whose rules match decides, overriding the
   levels after it either way. List the levels most authoritative first, or
@@ -314,8 +314,8 @@ If new geodata breaks a rule that compiled before, such as a file removed or
 replaced by a broken one, `Live` keeps the previous `Matcher` and reports the
 error, which `Live.RefreshErr` returns for health checks, and tries again
 once the files change. Replace a file by renaming a
-new one over it rather than writing it in place, so that no compile reads it
-half written.
+new one over it rather than writing it in place, so that compilation never
+reads a partially written file.
 
 ### Ports
 
