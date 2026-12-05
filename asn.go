@@ -21,12 +21,16 @@ const maxASNLine = 4096
 // from a text file of address blocks: one block per line, as a prefix
 // ("192.0.2.0/24,64500") or as the first and last address of a range
 // ("192.0.2.0,192.0.2.255,64500"), followed by the AS number, with or
-// without an "AS" prefix. Fields are separated by commas or tabs; fields
-// after the AS number, such as the AS name, are ignored, as are empty
-// lines and lines starting with '#'. AS number 0, which such files use
-// for unrouted space, maps to nothing. A block nested in another wins
-// inside it, so the most specific block decides; blocks that overlap
-// without nesting are an error.
+// without an "AS" prefix. Fields are separated by commas or tabs and may
+// be double-quoted; fields after the AS number, such as the AS name, are
+// ignored, as are empty lines, lines starting with '#' and a first line
+// that does not start with an address (a header). AS number 0, which such
+// files use for unrouted space, maps to nothing. A block nested in another
+// wins inside it, so the most specific block decides, and of identical
+// blocks the last; blocks that overlap without nesting are an error. A
+// block is IPv4 when both its ends are IPv4 or IPv4-mapped IPv6 addresses;
+// an IPv6 block spanning mapped and other addresses stays IPv6, and Lookup
+// of a mapped address finds only IPv4 blocks.
 //
 // An ASNTable does not change once read; its methods are safe for
 // concurrent use and Lookup does not allocate.
@@ -52,6 +56,12 @@ func ReadASN(r io.Reader, limits GeoLimits) (*ASNTable, error) {
 	var blocks []asnBlock
 	for line := 1; sc.Scan(); line++ {
 		b, ok, err := parseASNLine(sc.Bytes())
+		if err != nil && line == 1 && !startsWithAddr(sc.Bytes()) {
+			continue // a header row
+		}
+		if err != nil && lr.N <= 0 {
+			break // a line cut by the size limit
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: AS number file line %d: %w", ErrGeoData, line, err)
 		}
@@ -61,9 +71,9 @@ func ReadASN(r io.Reader, limits GeoLimits) (*ASNTable, error) {
 	}
 	if err := sc.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
-			err = fmt.Errorf("%w: AS number file line longer than %d bytes", errGeoLimit, maxASNLine)
+			return nil, fmt.Errorf("%w: AS number file line longer than %d bytes", errGeoLimit, maxASNLine)
 		}
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrGeoData, err)
 	}
 	if lr.N <= 0 {
 		return nil, fmt.Errorf("%w: AS number file larger than %d bytes", errGeoLimit, limits.MaxFileBytes)
@@ -130,32 +140,32 @@ func parseASNLine(line []byte) (asnBlock, bool, error) {
 	if len(line) == 0 || line[0] == '#' {
 		return asnBlock{}, false, nil
 	}
-	fields := strings.FieldsFunc(string(line), func(r rune) bool { return r == ',' || r == '\t' })
+	fields := splitASNLine(line)
 	if len(fields) < 2 {
 		return asnBlock{}, false, errors.New("want a block and an AS number")
 	}
 	var b asnBlock
 	asnField := fields[1]
-	if p, err := netip.ParsePrefix(strings.TrimSpace(fields[0])); err == nil {
+	if p, err := netip.ParsePrefix(fields[0]); err == nil {
 		p = p.Masked()
 		b.lo, b.hi = p.Addr(), lastAddr(p)
 	} else {
 		if len(fields) < 3 {
 			return asnBlock{}, false, errors.New("want a prefix or a range")
 		}
-		lo, err1 := netip.ParseAddr(strings.TrimSpace(fields[0]))
-		hi, err2 := netip.ParseAddr(strings.TrimSpace(fields[1]))
+		lo, err1 := netip.ParseAddr(fields[0])
+		hi, err2 := netip.ParseAddr(fields[1])
 		if err := errors.Join(err1, err2); err != nil {
 			return asnBlock{}, false, err
 		}
-		lo, hi = lo.Unmap(), hi.Unmap()
 		if lo.Is4() != hi.Is4() || hi.Less(lo) {
 			return asnBlock{}, false, errors.New("bad range")
 		}
 		b.lo, b.hi, asnField = lo.WithZone(""), hi.WithZone(""), fields[2]
 	}
-	b.lo, b.hi = b.lo.Unmap(), b.hi.Unmap()
-	asnField = strings.TrimSpace(asnField)
+	if b.lo.Is4In6() && b.hi.Is4In6() {
+		b.lo, b.hi = b.lo.Unmap(), b.hi.Unmap()
+	}
 	if len(asnField) > 2 && strings.EqualFold(asnField[:2], "AS") {
 		asnField = asnField[2:]
 	}
@@ -168,6 +178,32 @@ func parseASNLine(line []byte) (asnBlock, bool, error) {
 	}
 	b.asn = uint32(n)
 	return b, true, nil
+}
+
+// splitASNLine splits line at commas and tabs, keeping empty fields, and
+// trims blanks and double quotes from each field.
+func splitASNLine(line []byte) []string {
+	if len(line) == 0 {
+		return nil
+	}
+	fields := strings.Split(strings.ReplaceAll(string(line), "\t", ","), ",")
+	for i, f := range fields {
+		fields[i] = strings.Trim(strings.TrimSpace(f), `"`)
+	}
+	return fields
+}
+
+// startsWithAddr reports whether line starts with an address or prefix.
+func startsWithAddr(line []byte) bool {
+	f := splitASNLine(bytes.TrimSpace(line))
+	if len(f) == 0 {
+		return false
+	}
+	if _, err := netip.ParsePrefix(f[0]); err == nil {
+		return true
+	}
+	_, err := netip.ParseAddr(f[0])
+	return err == nil
 }
 
 // lastAddr is the last address of the masked prefix p.
@@ -292,9 +328,19 @@ func (g *GeoData) ASN() (*ASNTable, error) {
 	if err != nil {
 		return nil, prefixed(fmt.Errorf("%w: %w", ErrGeoData, err))
 	}
+	if limit := v.cfg.Limits.defaults().MaxFileBytes; fi.Size() > limit {
+		return nil, prefixed(fmt.Errorf("%w: AS number file larger than %d bytes", errGeoLimit, limit))
+	}
 	version := versionOf(fi)
 	g.mu.Lock()
 	if c := g.asn; c != nil && c.key == k && sameVersion(c.info, version) {
+		if v.cfgGen == g.cfgGen && g.tracked[k] == nil {
+			// evicted from tracking by other files: Check follows it again
+			if g.tracked == nil {
+				g.tracked = make(map[fileKey]*fileVersion)
+			}
+			g.tracked[k] = version
+		}
 		g.mu.Unlock()
 		return c.tab, nil
 	}

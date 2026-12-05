@@ -11,7 +11,10 @@ import (
 	"time"
 )
 
-const asnFixture = `# prefix,asn,name
+const asnFixture = `network,asn,name
+# comment
+"100.64.0.0/10",64560
+::/80,64570
 10.0.0.0/8,64500,"Outer, Inc."
 10.1.0.0/16,64501,Inner
 10.1.2.0/24,AS64502,Innermost
@@ -53,6 +56,8 @@ func TestASNLookup(t *testing.T) {
 		{"::ffff:10.1.2.3", 64502},
 		{"255.255.255.255", 64550},
 		{"9.255.255.255", 0},
+		{"100.64.1.1", 64560},
+		{"::1", 64570},
 	}
 	for _, c := range cases {
 		got, ok := tab.Lookup(netip.MustParseAddr(c.addr))
@@ -61,7 +66,7 @@ func TestASNLookup(t *testing.T) {
 		}
 	}
 	// v4: 5 ranges in 10/8, 192.0.2/25, merged 198.51.100-101, 203.0.113/24, the last address; v6: 3.
-	if n := tab.Len(); n != 12 {
+	if n := tab.Len(); n != 14 {
 		t.Errorf("Len = %d", n)
 	}
 	if _, ok := (*ASNTable)(nil).Lookup(netip.MustParseAddr("10.0.0.1")); ok {
@@ -76,9 +81,10 @@ func TestASNReadErrors(t *testing.T) {
 	for _, in := range []string{
 		"10.0.0.0/8",
 		"10.0.0.0/8,x",
+		"# c\n10.0.0.0/8,,64500",
 		"10.0.0.0,9.0.0.0,1",
 		"10.0.0.0,::1,1",
-		"nope,1",
+		"10.0.0.0/8,1\nnope,1",
 		"10.0.0.0/8,1\n10.255.0.0,11.0.0.0,2",
 		"10.0.0.0/8," + strings.Repeat("1", maxASNLine),
 	} {
