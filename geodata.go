@@ -54,7 +54,8 @@ type GeoIP struct {
 }
 
 // GeoData reads geoip.dat and geosite.dat files, protobuf GeoIPList and
-// GeoSiteList messages, for the rules of a Compiler. Opening a file indexes
+// GeoSiteList messages, for the rules of a Compiler, and an AS number file
+// (ASN). Opening a file indexes
 // its entries by code, so a lookup reads only the entry it needs, and a file
 // that changes on disk, or is replaced, is indexed again on the next lookup.
 // A change is seen in the file's size, modification time or identity, so a
@@ -73,7 +74,8 @@ type GeoData struct {
 	missing    map[fileKey]bool     // files that did not exist, for Check
 	siteCombos weakCache[domainSet] // merged entries by comboKey
 	ipCombos   weakCache[ipSet]
-	lives      liveList // the Lives compiled with the GeoData, for RefreshLives
+	asn        *asnCache // the table of the ASN file, read by ASN
+	lives      liveList  // the Lives compiled with the GeoData, for RefreshLives
 	cfg        GeoFiles
 	cfgGen     uint64 // counts SetFiles
 	gen        uint64 // counts SetFiles and changes seen in files
@@ -91,6 +93,8 @@ type GeoFiles struct {
 	IP string
 	// Site is the geosite.dat file of geosite: rules.
 	Site string
+	// ASN is the AS number file that ASN reads (see ASNTable).
+	ASN string
 	// Dir is where relative file names of ext: rules are looked up. Empty
 	// means the directory of the default file of the rule's kind, or of the
 	// other default file, or with FS the root of FS. Without any of them,
@@ -161,7 +165,7 @@ func NewGeoData(files GeoFiles) *GeoData {
 }
 
 func (f GeoFiles) trimmed() GeoFiles {
-	f.IP, f.Site, f.Dir = strings.TrimSpace(f.IP), strings.TrimSpace(f.Site), strings.TrimSpace(f.Dir)
+	f.IP, f.Site, f.ASN, f.Dir = strings.TrimSpace(f.IP), strings.TrimSpace(f.Site), strings.TrimSpace(f.ASN), strings.TrimSpace(f.Dir)
 	return f
 }
 
@@ -433,7 +437,7 @@ func (g *GeoData) Reset() {
 // generation. Check retains its independent metadata for active files.
 func (g *GeoData) resetLocked() {
 	g.gen++
-	g.files, g.siteCombos, g.ipCombos = nil, nil, nil
+	g.files, g.siteCombos, g.ipCombos, g.asn = nil, nil, nil, nil
 }
 
 // extPath resolves the file name of an ext: rule: a relative name is looked

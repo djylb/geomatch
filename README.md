@@ -268,6 +268,23 @@ set of failed opens is also checked for recovery. `GeoData.LoadIP`, `LoadSite`,
 categories and attributes a geosite file offers; they name files as `ext:`
 rules do.
 
+### AS numbers
+
+`GeoFiles.ASN` names a text file of address blocks and the AS numbers that
+originate them, one block per line as a prefix or a first and last address,
+then the AS number (`192.0.2.0/24,64500,Example`). `GeoData.ASN` reads it into
+an `ASNTable`, again only when the file changed, and `ASNTable.Lookup` returns
+the AS number of the most specific block holding an address. `ReadASN` reads
+a table from any reader.
+
+```go
+geo := geomatch.NewGeoData(geomatch.GeoFiles{ASN: "asn.csv"})
+if tab, err := geo.ASN(); err == nil {
+	asn, ok := tab.Lookup(netip.MustParseAddr("192.0.2.1"))
+	_, _ = asn, ok
+}
+```
+
 ### Updating geodata while running
 
 A `Live` holds rules and their `Matcher`, and compiles them again when their

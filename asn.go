@@ -1,0 +1,321 @@
+package geomatch
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// maxASNLine bounds one line of an AS number file.
+const maxASNLine = 4096
+
+// ASNTable maps IP addresses to the AS numbers that originate them, read
+// from a text file of address blocks: one block per line, as a prefix
+// ("192.0.2.0/24,64500") or as the first and last address of a range
+// ("192.0.2.0,192.0.2.255,64500"), followed by the AS number, with or
+// without an "AS" prefix. Fields are separated by commas or tabs; fields
+// after the AS number, such as the AS name, are ignored, as are empty
+// lines and lines starting with '#'. AS number 0, which such files use
+// for unrouted space, maps to nothing. A block nested in another wins
+// inside it, so the most specific block decides; blocks that overlap
+// without nesting are an error.
+//
+// An ASNTable does not change once read; its methods are safe for
+// concurrent use and Lookup does not allocate.
+type ASNTable struct {
+	v4 []asnSpan4
+	v6 []asnSpan6
+}
+
+type asnSpan4 struct{ lo, hi, asn uint32 }
+
+type asnSpan6 struct {
+	lo, hi [2]uint64
+	asn    uint32
+}
+
+// ReadASN reads an ASNTable from r (see ASNTable for the format), reading
+// at most limits.MaxFileBytes; zero limits use the defaults.
+func ReadASN(r io.Reader, limits GeoLimits) (*ASNTable, error) {
+	limits = limits.defaults()
+	lr := &io.LimitedReader{R: r, N: limits.MaxFileBytes + 1}
+	sc := bufio.NewScanner(lr)
+	sc.Buffer(make([]byte, 0, 512), maxASNLine)
+	var blocks []asnBlock
+	for line := 1; sc.Scan(); line++ {
+		b, ok, err := parseASNLine(sc.Bytes())
+		if err != nil {
+			return nil, fmt.Errorf("%w: AS number file line %d: %w", ErrGeoData, line, err)
+		}
+		if ok {
+			blocks = append(blocks, b)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			err = fmt.Errorf("%w: AS number file line longer than %d bytes", errGeoLimit, maxASNLine)
+		}
+		return nil, err
+	}
+	if lr.N <= 0 {
+		return nil, fmt.Errorf("%w: AS number file larger than %d bytes", errGeoLimit, limits.MaxFileBytes)
+	}
+	var t ASNTable
+	v4, err := flattenASN(blocks, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range v4 {
+		t.v4 = append(t.v4, asnSpan4{lo: v4Uint(s.lo), hi: v4Uint(s.hi), asn: s.asn})
+	}
+	v6, err := flattenASN(blocks, false)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range v6 {
+		t.v6 = append(t.v6, asnSpan6{lo: v6Uint(s.lo), hi: v6Uint(s.hi), asn: s.asn})
+	}
+	return &t, nil
+}
+
+// Lookup returns the AS number of the most specific block holding addr;
+// false when none does. An IPv4-mapped IPv6 address is looked up as IPv4.
+func (t *ASNTable) Lookup(addr netip.Addr) (uint32, bool) {
+	if t == nil || !addr.IsValid() {
+		return 0, false
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		a := v4Uint(addr)
+		i, _ := slices.BinarySearchFunc(t.v4, a, func(s asnSpan4, a uint32) int { return cmp.Compare(s.hi, a) })
+		if i < len(t.v4) && t.v4[i].lo <= a {
+			return t.v4[i].asn, true
+		}
+		return 0, false
+	}
+	a := v6Uint(addr)
+	i, _ := slices.BinarySearchFunc(t.v6, a, func(s asnSpan6, a [2]uint64) int { return cmp6(s.hi, a) })
+	if i < len(t.v6) && cmp6(t.v6[i].lo, a) <= 0 {
+		return t.v6[i].asn, true
+	}
+	return 0, false
+}
+
+// Len returns the number of disjoint address ranges of t that map to an
+// AS number.
+func (t *ASNTable) Len() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.v4) + len(t.v6)
+}
+
+// asnBlock is a block of a file: an address range and its AS number.
+type asnBlock struct {
+	lo, hi netip.Addr
+	asn    uint32
+}
+
+// parseASNLine parses one line; false for a line without a block.
+func parseASNLine(line []byte) (asnBlock, bool, error) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 || line[0] == '#' {
+		return asnBlock{}, false, nil
+	}
+	fields := strings.FieldsFunc(string(line), func(r rune) bool { return r == ',' || r == '\t' })
+	if len(fields) < 2 {
+		return asnBlock{}, false, errors.New("want a block and an AS number")
+	}
+	var b asnBlock
+	asnField := fields[1]
+	if p, err := netip.ParsePrefix(strings.TrimSpace(fields[0])); err == nil {
+		p = p.Masked()
+		b.lo, b.hi = p.Addr(), lastAddr(p)
+	} else {
+		if len(fields) < 3 {
+			return asnBlock{}, false, errors.New("want a prefix or a range")
+		}
+		lo, err1 := netip.ParseAddr(strings.TrimSpace(fields[0]))
+		hi, err2 := netip.ParseAddr(strings.TrimSpace(fields[1]))
+		if err := errors.Join(err1, err2); err != nil {
+			return asnBlock{}, false, err
+		}
+		lo, hi = lo.Unmap(), hi.Unmap()
+		if lo.Is4() != hi.Is4() || hi.Less(lo) {
+			return asnBlock{}, false, errors.New("bad range")
+		}
+		b.lo, b.hi, asnField = lo.WithZone(""), hi.WithZone(""), fields[2]
+	}
+	b.lo, b.hi = b.lo.Unmap(), b.hi.Unmap()
+	asnField = strings.TrimSpace(asnField)
+	if len(asnField) > 2 && strings.EqualFold(asnField[:2], "AS") {
+		asnField = asnField[2:]
+	}
+	n, err := strconv.ParseUint(asnField, 10, 32)
+	if err != nil {
+		return asnBlock{}, false, fmt.Errorf("bad AS number %q", asnField)
+	}
+	if n == 0 {
+		return asnBlock{}, false, nil
+	}
+	b.asn = uint32(n)
+	return b, true, nil
+}
+
+// lastAddr is the last address of the masked prefix p.
+func lastAddr(p netip.Prefix) netip.Addr {
+	b := p.Addr().AsSlice()
+	for i := p.Bits(); i < len(b)*8; i++ {
+		b[i/8] |= 0x80 >> (i % 8)
+	}
+	a, _ := netip.AddrFromSlice(b)
+	return a
+}
+
+// flattenASN turns the blocks of one family into disjoint, ascending
+// ranges, each with the AS number of the most specific block holding it.
+func flattenASN(blocks []asnBlock, v4 bool) ([]asnBlock, error) {
+	var bs []asnBlock
+	for _, b := range blocks {
+		if b.lo.Is4() == v4 {
+			bs = append(bs, b)
+		}
+	}
+	// Outer blocks first: ascending start, then descending end.
+	slices.SortStableFunc(bs, func(a, b asnBlock) int {
+		if c := a.lo.Compare(b.lo); c != 0 {
+			return c
+		}
+		return b.hi.Compare(a.hi)
+	})
+	var out []asnBlock
+	emit := func(lo, hi netip.Addr, asn uint32) {
+		if n := len(out); n > 0 && out[n-1].asn == asn && out[n-1].hi.Next() == lo {
+			out[n-1].hi = hi
+			return
+		}
+		out = append(out, asnBlock{lo: lo, hi: hi, asn: asn})
+	}
+	var stack []asnBlock
+	var cur netip.Addr // first address not yet emitted; invalid past the end
+	// closeTop emits the rest of the innermost open block and closes it.
+	closeTop := func() {
+		t := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.IsValid() && cur.Compare(t.hi) <= 0 {
+			emit(cur, t.hi, t.asn)
+			cur = t.hi.Next()
+		}
+	}
+	for _, b := range bs {
+		for len(stack) > 0 && stack[len(stack)-1].hi.Less(b.lo) {
+			closeTop()
+		}
+		if len(stack) > 0 {
+			t := stack[len(stack)-1]
+			if t.hi.Less(b.hi) {
+				return nil, fmt.Errorf("%w: AS number blocks %v-%v and %v-%v overlap", ErrGeoData, t.lo, t.hi, b.lo, b.hi)
+			}
+			if cur.IsValid() && cur.Less(b.lo) {
+				emit(cur, b.lo.Prev(), t.asn)
+			}
+		}
+		stack = append(stack, b)
+		cur = b.lo
+	}
+	for len(stack) > 0 {
+		closeTop()
+	}
+	return out, nil
+}
+
+func v4Uint(a netip.Addr) uint32 {
+	b := a.As4()
+	return binary.BigEndian.Uint32(b[:])
+}
+
+func v6Uint(a netip.Addr) [2]uint64 {
+	b := a.As16()
+	return [2]uint64{binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])}
+}
+
+func cmp6(a, b [2]uint64) int {
+	if c := cmp.Compare(a[0], b[0]); c != 0 {
+		return c
+	}
+	return cmp.Compare(a[1], b[1])
+}
+
+// asnCache is the ASNTable read from a file, with the version read.
+type asnCache struct {
+	tab  *ASNTable
+	info *fileVersion
+	key  fileKey
+}
+
+// ASN returns the ASNTable of the ASN file of g, read again when the file
+// changed since the last call. Reading or replacing it counts in
+// Generation as the other files do, and Check sees it change. It is
+// ErrNoGeoData without an ASN file and an ErrGeoData when the file is
+// missing or malformed.
+func (g *GeoData) ASN() (*ASNTable, error) {
+	if g == nil {
+		return nil, prefixed(ErrNoGeoData)
+	}
+	v := g.view()
+	k := fileKey{name: v.cfg.ASN}
+	if k.name == "" {
+		return nil, prefixed(ErrNoGeoData)
+	}
+	f, err := k.open(v.cfg.FS)
+	if err != nil {
+		g.mu.Lock()
+		if v.cfgGen == g.cfgGen && len(g.missing) < maxMissing {
+			if g.missing == nil {
+				g.missing = make(map[fileKey]bool)
+			}
+			g.missing[k] = true
+		}
+		g.mu.Unlock()
+		return nil, prefixed(fmt.Errorf("%w: %w", ErrGeoData, err))
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, prefixed(fmt.Errorf("%w: %w", ErrGeoData, err))
+	}
+	version := versionOf(fi)
+	g.mu.Lock()
+	if c := g.asn; c != nil && c.key == k && sameVersion(c.info, version) {
+		g.mu.Unlock()
+		return c.tab, nil
+	}
+	g.mu.Unlock()
+	tab, err := ReadASN(f, v.cfg.Limits)
+	if err != nil {
+		return nil, prefixed(err)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if v.cfgGen != g.cfgGen {
+		return tab, nil
+	}
+	if g.tracked == nil {
+		g.tracked = make(map[fileKey]*fileVersion)
+	}
+	if old := g.tracked[k]; g.missing[k] || old != nil && !sameVersion(version, old) {
+		g.gen++
+	}
+	delete(g.missing, k)
+	g.tracked[k] = version
+	g.asn = &asnCache{tab: tab, info: version, key: k}
+	return tab, nil
+}
