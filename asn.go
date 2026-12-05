@@ -380,6 +380,28 @@ func (t *ASNTable) spansOf(asn uint32) asnSpans {
 	return asnSpans{}
 }
 
+// Prefixes returns the CIDR prefixes that cover exactly the addresses
+// asn originates, IPv4 first, each family in address order, adjacent
+// blocks merged; nil when t maps nothing to asn. It is the form a caller
+// needs to hand an asn: rule to a matcher that does not read the file.
+func (t *ASNTable) Prefixes(asn uint32) []netip.Prefix {
+	if t == nil || asn == 0 {
+		return nil
+	}
+	s := t.addrsOf(asn)
+	var out []netip.Prefix
+	for _, r := range s.v4 {
+		var lo, hi [4]byte
+		binary.BigEndian.PutUint32(lo[:], r.lo)
+		binary.BigEndian.PutUint32(hi[:], r.hi)
+		out = rangePrefixes(netip.AddrFrom4(lo), netip.AddrFrom4(hi), out)
+	}
+	for _, r := range s.v6 {
+		out = rangePrefixes(addrOf(r.lo, 128), addrOf(r.hi, 128), out)
+	}
+	return out
+}
+
 // addrsOf returns the addresses of t that asn originates.
 func (t *ASNTable) addrsOf(asn uint32) *ipSet {
 	var b ipSetBuilder

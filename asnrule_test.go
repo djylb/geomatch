@@ -2,9 +2,11 @@ package geomatch
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -142,5 +144,23 @@ func TestASNRuleLive(t *testing.T) {
 	}
 	if replaced, err := l.Refresh(); replaced || !errors.Is(err, ErrGeoData) || !l.Matcher().Match("9.9.9.9") {
 		t.Fatalf("Refresh with a removed file = %v, %v", replaced, err)
+	}
+}
+
+func TestASNPrefixes(t *testing.T) {
+	tab, err := ReadASN(strings.NewReader(asnRuleFile+"10.2.0.0/16,13335\n"), GeoLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fmt.Sprint(tab.Prefixes(13335))
+	want := "[10.1.0.0/16 10.2.0.0/16 192.0.2.0/29 192.0.2.8/31 2001:db8::/32]"
+	if got != want {
+		t.Errorf("Prefixes(13335) = %s, want %s", got, want)
+	}
+	if got := fmt.Sprint(tab.Prefixes(64500)); got != "[10.0.0.0/16 10.3.0.0/16 10.4.0.0/14 10.8.0.0/13 10.16.0.0/12 10.32.0.0/11 10.64.0.0/10 10.128.0.0/9]" {
+		t.Errorf("Prefixes(64500) = %s", got)
+	}
+	if tab.Prefixes(1) != nil || tab.Prefixes(0) != nil || (*ASNTable)(nil).Prefixes(13335) != nil {
+		t.Error("Prefixes of an unknown AS")
 	}
 }
