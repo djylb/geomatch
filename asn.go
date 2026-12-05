@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // maxASNLine bounds one line of an AS number file.
@@ -37,6 +38,9 @@ const maxASNLine = 4096
 type ASNTable struct {
 	v4 []asnSpan4
 	v6 []asnSpan6
+	// index maps AS numbers to their spans, built by spansOf.
+	indexOnce sync.Once
+	index     map[uint32]*asnSpans
 }
 
 type asnSpan4 struct{ lo, hi, asn uint32 }
@@ -346,21 +350,50 @@ func (g *GeoData) compiledASN(v view, asn uint32) (*geoIPSet, *source, error) {
 	return s, src, nil
 }
 
+// asnSpans are the positions in v4 and v6 of the spans of one AS number.
+type asnSpans struct{ v4, v6 []int32 }
+
+// spansOf returns the spans of asn, from an index of t built once, so that
+// compiling many asn: rules, or one for an AS number t lacks, does not scan
+// the whole table each time.
+func (t *ASNTable) spansOf(asn uint32) asnSpans {
+	t.indexOnce.Do(func() {
+		t.index = make(map[uint32]*asnSpans)
+		at := func(n uint32) *asnSpans {
+			s := t.index[n]
+			if s == nil {
+				s = &asnSpans{}
+				t.index[n] = s
+			}
+			return s
+		}
+		for i, s := range t.v4 {
+			at(s.asn).v4 = append(at(s.asn).v4, int32(i))
+		}
+		for i, s := range t.v6 {
+			at(s.asn).v6 = append(at(s.asn).v6, int32(i))
+		}
+	})
+	if s := t.index[asn]; s != nil {
+		return *s
+	}
+	return asnSpans{}
+}
+
 // addrsOf returns the addresses of t that asn originates.
 func (t *ASNTable) addrsOf(asn uint32) *ipSet {
 	var b ipSetBuilder
-	for _, s := range t.v4 {
-		if s.asn == asn {
-			var lo, hi [4]byte
-			binary.BigEndian.PutUint32(lo[:], s.lo)
-			binary.BigEndian.PutUint32(hi[:], s.hi)
-			b.addRange(netip.AddrFrom4(lo), netip.AddrFrom4(hi))
-		}
+	spans := t.spansOf(asn)
+	for _, i := range spans.v4 {
+		s := t.v4[i]
+		var lo, hi [4]byte
+		binary.BigEndian.PutUint32(lo[:], s.lo)
+		binary.BigEndian.PutUint32(hi[:], s.hi)
+		b.addRange(netip.AddrFrom4(lo), netip.AddrFrom4(hi))
 	}
-	for _, s := range t.v6 {
-		if s.asn == asn {
-			b.addRange(addrFrom6(s.lo), addrFrom6(s.hi))
-		}
+	for _, i := range spans.v6 {
+		s := t.v6[i]
+		b.addRange(addrFrom6(s.lo), addrFrom6(s.hi))
 	}
 	return b.build()
 }
