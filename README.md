@@ -277,6 +277,14 @@ an `ASNTable`, again only when the file changed, and `ASNTable.Lookup` returns
 the AS number of the most specific block holding an address. `ReadASN` reads
 a table from any reader.
 
+An `asn:13335` rule (also `asn:AS13335`, and `asn:!13335` for the addresses
+outside) matches the addresses that the file maps to that AS number. It is an
+address rule like `geoip:`: names match it only once resolved. Without an ASN
+file, with a missing or malformed one, or when the file maps no address to the
+number, the rule is skipped and named as a `geoip:` rule without its geodata
+is, with an `ErrGeoData` cause (`ErrNoGeoData`, `ErrCodeNotFound`); a `Live`
+compiles it again when the file appears or changes.
+
 ```go
 geo := geomatch.NewGeoData(geomatch.GeoFiles{ASN: "asn.csv"})
 if tab, err := geo.ASN(); err == nil {
@@ -390,6 +398,7 @@ The syntax adds to that of the [rules table](#rules):
 ```
 rule      = kind ":" value [":" ports]     ; full, domain, keyword, dotless
           | "geoip:" ["!"] code [":" ports]
+          | "asn:" ["!"] ["AS"] number [":" ports]
           | "geosite:" code *("@" attr) [":" ports]
           | "regexp:" pattern               ; no ports: a pattern may hold ":"
           | ext-kind ":" file ":" code      ; ext, ext-ip, ext-domain: no ports
@@ -528,6 +537,8 @@ without a kind stays so (`Rule.Plain`).
 | `geoip:!cn`                             | every address outside that entry                              | `RuleGeoIP`     |
 | `geoip:private`                         | private and special-use ranges, built in if the file lacks it | `RuleGeoIP`     |
 | `ext-ip:file.dat:code`                  | an entry of another geoip file                                | `RuleGeoIP`     |
+| `asn:13335`, `asn:AS13335`              | addresses the AS originates, per the file `GeoFiles.ASN`      | `RuleASN`       |
+| `asn:!13335`                            | every address outside them                                    | `RuleASN`       |
 | `full:example.com`                      | exactly `example.com`                                         | `RuleFull`      |
 | `domain:example.com`, `*example.com`    | `example.com` and its subdomains                              | `RuleDomain`    |
 | `*.example.com`                         | the subdomains of `example.com` only                          | `RuleSubdomain` |

@@ -97,7 +97,7 @@ func (c *builder) add(r Rule, re *hostRegexp) error {
 	}
 	p := probe{rule: r, ports: ports}
 	switch r.Kind {
-	case RuleGeoIP, RuleGeoSite, RuleExt:
+	case RuleGeoIP, RuleASN, RuleGeoSite, RuleExt:
 		geo, site, src, err := c.geoData().compiledRule(c.view, r)
 		c.addSource(src)
 		if err != nil {
@@ -124,7 +124,7 @@ func (c *builder) add(r Rule, re *hostRegexp) error {
 	case r.Kind == RulePort:
 		c.ipRules++
 		c.domRules++
-	case r.Kind == RuleIP, r.Kind == RuleGeoIP, r.Kind == RuleExt && p.geo != nil:
+	case r.Kind == RuleIP, r.Kind == RuleGeoIP, r.Kind == RuleASN, r.Kind == RuleExt && p.geo != nil:
 		c.ipRules++
 	default:
 		c.domRules++
@@ -165,7 +165,7 @@ func (c *builder) install(p probe) {
 		} else {
 			c.ips.addPrefix(r.Prefix)
 		}
-	case RuleGeoIP, RuleGeoSite, RuleExt:
+	case RuleGeoIP, RuleASN, RuleGeoSite, RuleExt:
 		if p.geo != nil {
 			c.addGeoIPSet(p.geo, r.Negate)
 		} else {

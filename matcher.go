@@ -32,7 +32,7 @@ import (
 // match every query as before.
 type Matcher struct {
 	ipSets    []*ipSet      // address rules, then geoip entries shared through GeoData
-	inverse   []*ipSet      // geoip:!code and reverse_match entries
+	inverse   []*ipSet      // geoip:!code, asn:!number and reverse_match entries
 	domSets   []*domainSet  // domain rules, then geosite entries shared through GeoData
 	ports     *portIndex    // the rules with ports, or nil
 	explain   *explainIndex // finds the first rule that matches, for Find
@@ -408,7 +408,7 @@ func (p *probe) matchHost(host string) bool {
 		return p.site != nil && p.site.match(host)
 	case RulePort:
 		return true
-	case RuleIP, RuleGeoIP:
+	case RuleIP, RuleGeoIP, RuleASN:
 		return false // address rules
 	default:
 		return false

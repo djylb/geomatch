@@ -23,6 +23,10 @@ const (
 	// RuleGeoIP matches the addresses of a geoip entry, or those outside it
 	// with Negate.
 	RuleGeoIP
+	// RuleASN matches the addresses that the AS number ASN originates, as
+	// the AS number file of GeoData (GeoFiles.ASN) maps them, or those
+	// outside them with Negate.
+	RuleASN
 	// RuleFull matches the host Value exactly.
 	RuleFull
 	// RuleDomain matches Value and its subdomains.
@@ -47,10 +51,10 @@ const (
 	RulePort
 )
 
-// String returns the name of k, the prefix of its rules: ip, geoip, full,
+// String returns the name of k, the prefix of its rules: ip, geoip, asn, full,
 // domain, subdomain, keyword, regexp, dotless, geosite or ext.
 func (k RuleKind) String() string {
-	names := [...]string{RuleIP: "ip", RuleGeoIP: textGeoIP, RuleFull: textFull, RuleDomain: textDomain,
+	names := [...]string{RuleIP: "ip", RuleGeoIP: textGeoIP, RuleASN: textASN, RuleFull: textFull, RuleDomain: textDomain,
 		RuleSubdomain: "subdomain", RuleKeyword: textKeyword, RuleRegexp: textRegexp, RuleDotless: textDotless,
 		RuleGeoSite: textGeoSite, RuleExt: textExt, RulePort: "port"}
 	if int(k) < len(names) && names[k] != "" {
@@ -89,9 +93,12 @@ type Rule struct {
 	// none means every port, but for RulePort. Regexp: and ext rules have
 	// none. See Matcher for how queries without a port match them.
 	Ports []PortRange
+	// ASN is the AS number of RuleASN, never 0.
+	ASN uint32
 	// Kind is what the rule matches and how its value reads.
 	Kind RuleKind
-	// Negate inverts a geoip entry: the rule matches the addresses outside it.
+	// Negate inverts a geoip entry or an AS number: the rule matches the
+	// addresses outside it.
 	Negate bool
 	// Plain marks a domain written without a kind, such as example.com,
 	// whose kind the PlainDomain of the Compiler that compiles it decides:
@@ -163,7 +170,7 @@ func parsePortRule(s string, plain RuleKind) (Rule, error) {
 	kind, value, ok := strings.Cut(s, ":")
 	if ok {
 		switch strings.ToLower(kind) {
-		case textGeoIP, textGeoSite, textFull, textDomain, textKeyword, textDotless:
+		case textGeoIP, textASN, textGeoSite, textFull, textDomain, textKeyword, textDotless:
 			plainValue, ports, hasPorts := strings.Cut(value, ":")
 			r, err := parseClassic(kind + ":" + plainValue)
 			if err != nil || !hasPorts {
@@ -183,7 +190,7 @@ func parsePortRule(s string, plain RuleKind) (Rule, error) {
 // isRuleKind reports whether s, lowercase, is the kind of a rule.
 func isRuleKind(s string) bool {
 	switch s {
-	case textGeoIP, textExtIP, textGeoSite, textExtDomain, textExt, textFull, textDomain, textKeyword, textRegexp, textDotless:
+	case textGeoIP, textASN, textExtIP, textGeoSite, textExtDomain, textExt, textFull, textDomain, textKeyword, textRegexp, textDotless:
 		return true
 	}
 	return false
@@ -383,6 +390,9 @@ func parseClassic(s string) (Rule, error) {
 	case textGeoIP:
 		code, negate, err := parseCode(value)
 		return Rule{Kind: RuleGeoIP, Code: code, Negate: negate}, err
+	case textASN:
+		asn, negate, err := parseASN(value)
+		return Rule{Kind: RuleASN, ASN: asn, Negate: negate}, err
 	case textExtIP:
 		file, rest, err := splitExt(value)
 		if err != nil {
@@ -571,7 +581,7 @@ func (r Rule) text() string {
 			return r.Value
 		case RuleSubdomain:
 			return "." + r.Value
-		case RuleIP, RuleGeoIP, RuleRegexp, RuleDotless, RuleGeoSite, RuleExt, RulePort:
+		case RuleIP, RuleGeoIP, RuleASN, RuleRegexp, RuleDotless, RuleGeoSite, RuleExt, RulePort:
 			// Never plain: written with their kind below.
 		}
 	}
@@ -589,6 +599,11 @@ func (r Rule) text() string {
 			return textExtIP + ":" + r.File + ":" + code
 		}
 		return "geoip:" + code
+	case RuleASN:
+		if r.Negate {
+			return "asn:!" + strconv.FormatUint(uint64(r.ASN), 10)
+		}
+		return "asn:" + strconv.FormatUint(uint64(r.ASN), 10)
 	case RuleGeoSite:
 		if r.File != "" {
 			return textExtDomain + ":" + r.File + ":" + code
@@ -620,7 +635,7 @@ func (r Rule) text() string {
 //
 //goland:noinspection GoMixedReceiverTypes
 func (r Rule) IsIP() bool {
-	return r.Kind == RuleIP || r.Kind == RuleGeoIP || r.Kind == RuleExt || r.Kind == RulePort
+	return r.Kind == RuleIP || r.Kind == RuleGeoIP || r.Kind == RuleASN || r.Kind == RuleExt || r.Kind == RulePort
 }
 
 // IsDomain reports whether the rule matches domain names.
@@ -662,6 +677,28 @@ func (r *Rule) UnmarshalText(text []byte) error {
 	}
 	*r = rule
 	return nil
+}
+
+// parseASN parses the AS number of an asn: rule, with or without an AS
+// prefix of any case, which ! negates as it does a geoip code.
+func parseASN(value string) (asn uint32, negate bool, err error) {
+	value = strings.TrimSpace(value)
+	value, negate = strings.CutPrefix(value, "!")
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false, errEmptyValue
+	}
+	if len(value) > 2 && strings.EqualFold(value[:2], "AS") {
+		value = value[2:]
+	}
+	if value[0] < '0' || value[0] > '9' {
+		return 0, false, fmt.Errorf("invalid AS number %q", value)
+	}
+	n, err := strconv.ParseUint(value, 10, 32)
+	if err != nil || n == 0 {
+		return 0, false, fmt.Errorf("invalid AS number %q", value)
+	}
+	return uint32(n), negate, nil
 }
 
 // parseCode parses a geoip code, which ! negates.

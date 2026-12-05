@@ -175,7 +175,7 @@ func portsAllowed(r *Rule) bool {
 		return false
 	case RuleGeoIP, RuleGeoSite:
 		return r.File == ""
-	case RuleIP, RuleFull, RuleDomain, RuleSubdomain, RuleKeyword, RuleDotless, RulePort:
+	case RuleIP, RuleASN, RuleFull, RuleDomain, RuleSubdomain, RuleKeyword, RuleDotless, RulePort:
 		return true
 	default:
 		return false

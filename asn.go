@@ -290,10 +290,12 @@ func cmp6(a, b [2]uint64) int {
 	return cmp.Compare(a[1], b[1])
 }
 
-// asnCache is the ASNTable read from a file, with the version read.
+// asnCache is the ASNTable read from a file, with the version read, and
+// the address sets compiled from it for asn: rules, by AS number.
 type asnCache struct {
 	tab  *ASNTable
 	info *fileVersion
+	sets map[uint32]*geoIPSet
 	key  fileKey
 }
 
@@ -306,11 +308,79 @@ func (g *GeoData) ASN() (*ASNTable, error) {
 	if g == nil {
 		return nil, prefixed(ErrNoGeoData)
 	}
-	v := g.view()
+	c, _, err := g.asnTable(g.view())
+	if err != nil {
+		return nil, prefixed(err)
+	}
+	return c.tab, nil
+}
+
+// compiledASN returns the addresses that asn originates, per the ASN file
+// of v, compiled once for each version of the file, and the file read, for
+// Matcher.Stale: without a version if it could not be opened.
+func (g *GeoData) compiledASN(v view, asn uint32) (*geoIPSet, *source, error) {
+	c, src, err := g.asnTable(v)
+	if err != nil {
+		return nil, src, err
+	}
+	g.mu.Lock()
+	s := c.sets[asn]
+	g.mu.Unlock()
+	if s != nil {
+		return s, src, nil
+	}
+	set := c.tab.addrsOf(asn)
+	if set.ranges() == 0 {
+		return nil, src, fmt.Errorf("%w: AS%d", ErrCodeNotFound, asn)
+	}
+	s = &geoIPSet{set: set}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if old := c.sets[asn]; old != nil {
+		return old, src, nil
+	}
+	if c.sets == nil {
+		c.sets = make(map[uint32]*geoIPSet)
+	}
+	c.sets[asn] = s
+	return s, src, nil
+}
+
+// addrsOf returns the addresses of t that asn originates.
+func (t *ASNTable) addrsOf(asn uint32) *ipSet {
+	var b ipSetBuilder
+	for _, s := range t.v4 {
+		if s.asn == asn {
+			var lo, hi [4]byte
+			binary.BigEndian.PutUint32(lo[:], s.lo)
+			binary.BigEndian.PutUint32(hi[:], s.hi)
+			b.addRange(netip.AddrFrom4(lo), netip.AddrFrom4(hi))
+		}
+	}
+	for _, s := range t.v6 {
+		if s.asn == asn {
+			b.addRange(addrFrom6(s.lo), addrFrom6(s.hi))
+		}
+	}
+	return b.build()
+}
+
+func addrFrom6(u [2]uint64) netip.Addr {
+	var a [16]byte
+	binary.BigEndian.PutUint64(a[:8], u[0])
+	binary.BigEndian.PutUint64(a[8:], u[1])
+	return netip.AddrFrom16(a)
+}
+
+// asnTable returns the cached table of the ASN file of v, read again when
+// the file changed, and the file read as a source: nil without an ASN file,
+// without a version when the file could not be opened.
+func (g *GeoData) asnTable(v view) (*asnCache, *source, error) {
 	k := fileKey{name: v.cfg.ASN}
 	if k.name == "" {
-		return nil, prefixed(ErrNoGeoData)
+		return nil, nil, ErrNoGeoData
 	}
+	src := &source{fsys: v.cfg.FS, key: k}
 	f, err := k.open(v.cfg.FS)
 	if err != nil {
 		g.mu.Lock()
@@ -321,17 +391,18 @@ func (g *GeoData) ASN() (*ASNTable, error) {
 			g.missing[k] = true
 		}
 		g.mu.Unlock()
-		return nil, prefixed(fmt.Errorf("%w: %w", ErrGeoData, err))
+		return nil, src, fmt.Errorf("%w: %w", ErrGeoData, err)
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, prefixed(fmt.Errorf("%w: %w", ErrGeoData, err))
-	}
-	if limit := v.cfg.Limits.defaults().MaxFileBytes; fi.Size() > limit {
-		return nil, prefixed(fmt.Errorf("%w: AS number file larger than %d bytes", errGeoLimit, limit))
+		return nil, src, fmt.Errorf("%w: %w", ErrGeoData, err)
 	}
 	version := versionOf(fi)
+	src.info = version
+	if limit := v.cfg.Limits.defaults().MaxFileBytes; fi.Size() > limit {
+		return nil, src, fmt.Errorf("%w: AS number file larger than %d bytes", errGeoLimit, limit)
+	}
 	g.mu.Lock()
 	if c := g.asn; c != nil && c.key == k && sameVersion(c.info, version) {
 		if v.cfgGen == g.cfgGen && g.tracked[k] == nil {
@@ -342,17 +413,18 @@ func (g *GeoData) ASN() (*ASNTable, error) {
 			g.tracked[k] = version
 		}
 		g.mu.Unlock()
-		return c.tab, nil
+		return c, src, nil
 	}
 	g.mu.Unlock()
 	tab, err := ReadASN(f, v.cfg.Limits)
 	if err != nil {
-		return nil, prefixed(err)
+		return nil, src, err
 	}
+	c := &asnCache{tab: tab, info: version, key: k}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if v.cfgGen != g.cfgGen {
-		return tab, nil
+		return c, src, nil
 	}
 	if g.tracked == nil {
 		g.tracked = make(map[fileKey]*fileVersion)
@@ -362,6 +434,6 @@ func (g *GeoData) ASN() (*ASNTable, error) {
 	}
 	delete(g.missing, k)
 	g.tracked[k] = version
-	g.asn = &asnCache{tab: tab, info: version, key: k}
-	return tab, nil
+	g.asn = c
+	return c, src, nil
 }

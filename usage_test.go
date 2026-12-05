@@ -99,7 +99,7 @@ func TestKindError(t *testing.T) {
 		!errors.Is(err, ErrKindDisabled) || !errors.Is(err, ErrInvalidRule) {
 		t.Fatalf("error = %v", err)
 	}
-	if got := ke.Error(); got != "keyword rules are not allowed here (allowed: ip, geoip)" {
+	if got := ke.Error(); got != "keyword rules are not allowed here (allowed: ip, geoip, asn)" {
 		t.Errorf("message = %q", got)
 	}
 	if KindSet(0).String() != AllKinds.String() || KindSet(1).String() != "none" {

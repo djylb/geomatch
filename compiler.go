@@ -18,10 +18,10 @@ import (
 // Rules that the settings do not allow are invalid: ParseRules rejects them
 // as Compile does, so validating configuration catches them.
 type Compiler struct {
-	// GeoData reads geoip:, geosite: and ext: rules. Every Matcher compiled
+	// GeoData reads geoip:, asn:, geosite: and ext: rules. Every Matcher compiled
 	// with one GeoData shares the geodata entries compiled for it. Nil reads
 	// no geodata: geoip:private uses the built-in ranges, ext: rules read
-	// only absolute file names, and other geoip: and geosite: rules fail
+	// only absolute file names, and other geoip:, asn: and geosite: rules fail
 	// with ErrNoGeoData.
 	GeoData *GeoData
 	// Limits bound the rules of one call; rules beyond them fail with
@@ -60,12 +60,12 @@ const (
 	AllKinds KindSet = 1<<(RulePort+1) - 1<<RuleIP
 	// IPKinds holds the kinds that match IP addresses only, for rules about
 	// addresses such as those of clients.
-	IPKinds KindSet = 1<<RuleIP | 1<<RuleGeoIP
+	IPKinds KindSet = 1<<RuleIP | 1<<RuleGeoIP | 1<<RuleASN
 	// DomainKinds holds the kinds that match domain names only.
 	DomainKinds KindSet = 1<<(RuleGeoSite+1) - 1<<RuleFull
 	// GeoKinds holds the kinds that read geodata files: AllKinds &^ GeoKinds
 	// leaves the rules that need no geodata.
-	GeoKinds KindSet = 1<<RuleGeoIP | 1<<RuleGeoSite | 1<<RuleExt
+	GeoKinds KindSet = 1<<RuleGeoIP | 1<<RuleASN | 1<<RuleGeoSite | 1<<RuleExt
 )
 
 // KindsOf returns the listed kinds. An empty list returns NoKinds.
@@ -427,7 +427,11 @@ func (r Rule) validateFields() error {
 		return errors.New("an address range that does not start at an address")
 	case !domain && r.Value != "":
 		return errors.New("value on a non-domain rule")
-	case !geo && (r.File != "" || r.Code != "" || len(r.Attrs) > 0 || r.Negate):
+	case (r.Kind == RuleASN) != (r.ASN != 0):
+		return errors.New("invalid AS number for rule kind")
+	case r.Kind == RuleASN && (r.File != "" || r.Code != "" || len(r.Attrs) > 0):
+		return errors.New("geodata fields on an asn rule")
+	case !geo && r.Kind != RuleASN && (r.File != "" || r.Code != "" || len(r.Attrs) > 0 || r.Negate):
 		return errors.New("geodata fields on another rule kind")
 	case r.Negate && r.Kind == RuleGeoSite || len(r.Attrs) > 0 && (r.Kind == RuleGeoIP || r.Negate):
 		return errors.New("incompatible geodata fields")

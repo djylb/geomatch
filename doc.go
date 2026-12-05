@@ -1,5 +1,5 @@
 // Package geomatch matches IP addresses and domain names against routing
-// rules, including geoip: and geosite: rules backed by geoip.dat and
+// rules, including geoip:, asn: and geosite: rules backed by geoip.dat and
 // geosite.dat files, for access control and traffic routing. It depends only
 // on the standard library.
 //
@@ -26,6 +26,9 @@
 //	geoip:private              private and special-use ranges, built in when
 //	                           the file lacks them or there is no file
 //	ext-ip:file.dat:code       an entry of another geoip file
+//	asn:13335, asn:AS13335     the addresses the AS originates, per the AS
+//	                           number file (GeoFiles.ASN)
+//	asn:!13335                 every address outside them
 //
 // Domain rules, matched case-insensitively against the host:
 //

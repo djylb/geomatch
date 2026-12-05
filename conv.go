@@ -12,6 +12,7 @@ const (
 	textExtIP     = "ext-ip"
 	textExtDomain = "ext-domain"
 	textGeoIP     = "geoip"
+	textASN       = "asn"
 	textRegexp    = "regexp"
 	textFull      = "full"
 	textKeyword   = "keyword"

@@ -499,11 +499,14 @@ func (g *GeoData) load(file, code string, kind int) (GeoIP, []Domain, error) {
 	return geo, domains, nil
 }
 
-// compiledRule returns the compiled geo entry of a RuleGeoIP, RuleGeoSite or
-// RuleExt rule, from the cache when another rule used it.
+// compiledRule returns the compiled geo entry of a RuleGeoIP, RuleASN,
+// RuleGeoSite or RuleExt rule, from the cache when another rule used it.
 func (g *GeoData) compiledRule(v view, r Rule) (*geoIPSet, *domainSet, *source, error) {
 	kind := kindAny
 	switch r.Kind {
+	case RuleASN:
+		geo, src, err := g.compiledASN(v, r.ASN)
+		return geo, nil, src, err
 	case RuleGeoIP:
 		kind = kindIP
 	case RuleGeoSite:

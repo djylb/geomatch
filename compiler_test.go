@@ -19,7 +19,7 @@ func TestKindSet(t *testing.T) {
 		if !zero.Has(k) || !AllKinds.Has(k) {
 			t.Errorf("%v not in every set", k)
 		}
-		if IPKinds.Has(k) != (k == RuleIP || k == RuleGeoIP) {
+		if IPKinds.Has(k) != (k == RuleIP || k == RuleGeoIP || k == RuleASN) {
 			t.Errorf("IPKinds.Has(%v)", k)
 		}
 		if DomainKinds.Has(k) != (k >= RuleFull && k <= RuleGeoSite) {
@@ -35,10 +35,10 @@ func TestKindSet(t *testing.T) {
 	if s := AllKinds.Without(RuleRegexp, RuleExt); s.Has(RuleRegexp) || s.Has(RuleExt) || !s.Has(RuleKeyword) {
 		t.Error("Without")
 	}
-	if zero.Without(RuleIP) != AllKinds&^KindsOf(RuleIP) || IPKinds.Without(RuleIP) != KindsOf(RuleGeoIP) {
+	if zero.Without(RuleIP) != AllKinds&^KindsOf(RuleIP) || IPKinds.Without(RuleIP) != KindsOf(RuleGeoIP, RuleASN) {
 		t.Error("Without of the zero KindSet or a subset")
 	}
-	if s := AllKinds &^ GeoKinds; s.Has(RuleGeoIP) || s.Has(RuleGeoSite) || s.Has(RuleExt) || !s.Has(RuleIP) || !s.Has(RuleDotless) {
+	if s := AllKinds &^ GeoKinds; s.Has(RuleGeoIP) || s.Has(RuleASN) || s.Has(RuleGeoSite) || s.Has(RuleExt) || !s.Has(RuleIP) || !s.Has(RuleDotless) {
 		t.Error("GeoKinds")
 	}
 	if _, err := (Compiler{Kinds: AllKinds &^ GeoKinds}).ParseRule("geoip:private"); !errors.Is(err, ErrKindDisabled) {
