@@ -77,6 +77,21 @@ func TestASNLookup(t *testing.T) {
 	}
 }
 
+func TestASNName(t *testing.T) {
+	tab, err := ReadASN(strings.NewReader(asnFixture+"10.3.0.0/16,64500,Later name\n10.4.0.0/16,64580,\"Say \"\"hi\"\"\"\n"), GeoLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for asn, want := range map[uint32]string{64500: "Outer, Inc.", 64501: "Inner", 64502: "Innermost", 64510: "tab range", 64520: "", 64580: `Say "hi"`, 0: "", 1: ""} {
+		if got := tab.Name(asn); got != want {
+			t.Errorf("Name(%d) = %q, want %q", asn, got, want)
+		}
+	}
+	if (*ASNTable)(nil).Name(64500) != "" {
+		t.Error("nil table has a name")
+	}
+}
+
 func TestASNReadErrors(t *testing.T) {
 	for _, in := range []string{
 		"10.0.0.0/8",

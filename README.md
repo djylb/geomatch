@@ -276,7 +276,9 @@ then the AS number (`192.0.2.0/24,64500,Example`). `GeoData.ASN` reads it into
 an `ASNTable`, again only when the file changed, and `ASNTable.Lookup` returns
 the AS number of the most specific block holding an address, and
 `ASNTable.Prefixes` the CIDR prefixes an AS number originates (to hand an
-`asn:` rule to a matcher that does not read the file). `ReadASN` reads a table
+`asn:` rule to a matcher that does not read the file). `ASNTable.Name`
+returns the name the file gives an AS number (the field after the number;
+quoted fields may hold commas). `ReadASN` reads a table
 from any reader.
 
 An `asn:13335` rule (also `asn:AS13335`, and `asn:!13335` for the addresses

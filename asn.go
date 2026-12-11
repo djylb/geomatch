@@ -23,8 +23,9 @@ const maxASNLine = 4096
 // ("192.0.2.0/24,64500") or as the first and last address of a range
 // ("192.0.2.0,192.0.2.255,64500"), followed by the AS number, with or
 // without an "AS" prefix. Fields are separated by commas or tabs and may
-// be double-quoted; fields after the AS number, such as the AS name, are
-// ignored, as are empty lines, lines starting with '#' and a first line
+// be double-quoted (a quoted field may hold commas). The field after the AS
+// number, when present, is the AS name (Name): the first non-empty name of
+// a number in the file wins. Further fields are ignored, as are empty lines, lines starting with '#' and a first line
 // that does not start with an address (a header). AS number 0, which such
 // files use for unrouted space, maps to nothing. A block nested in another
 // wins inside it, so the most specific block decides, and of identical
@@ -38,6 +39,8 @@ const maxASNLine = 4096
 type ASNTable struct {
 	v4 []asnSpan4
 	v6 []asnSpan6
+	// names maps AS numbers to the names the file gives them.
+	names map[uint32]string
 	// index maps AS numbers to their spans, built by spansOf.
 	indexOnce sync.Once
 	index     map[uint32]*asnSpans
@@ -58,8 +61,9 @@ func ReadASN(r io.Reader, limits GeoLimits) (*ASNTable, error) {
 	sc := bufio.NewScanner(lr)
 	sc.Buffer(make([]byte, 0, 512), maxASNLine)
 	var blocks []asnBlock
+	names := map[uint32]string{}
 	for line := 1; sc.Scan(); line++ {
-		b, ok, err := parseASNLine(sc.Bytes())
+		b, name, ok, err := parseASNLine(sc.Bytes())
 		if err != nil && line == 1 && !startsWithAddr(sc.Bytes()) {
 			continue // a header row
 		}
@@ -71,6 +75,9 @@ func ReadASN(r io.Reader, limits GeoLimits) (*ASNTable, error) {
 		}
 		if ok {
 			blocks = append(blocks, b)
+			if _, seen := names[b.asn]; !seen && name != "" {
+				names[b.asn] = name
+			}
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -82,7 +89,7 @@ func ReadASN(r io.Reader, limits GeoLimits) (*ASNTable, error) {
 	if lr.N <= 0 {
 		return nil, fmt.Errorf("%w: AS number file larger than %d bytes", errGeoLimit, limits.MaxFileBytes)
 	}
-	var t ASNTable
+	t := ASNTable{names: names}
 	v4, err := flattenASN(blocks, true)
 	if err != nil {
 		return nil, err
@@ -123,6 +130,14 @@ func (t *ASNTable) Lookup(addr netip.Addr) (uint32, bool) {
 	return 0, false
 }
 
+// Name returns the name the file gives AS number asn ("" when none).
+func (t *ASNTable) Name(asn uint32) string {
+	if t == nil {
+		return ""
+	}
+	return t.names[asn]
+}
+
 // Len returns the number of disjoint address ranges of t that map to an
 // AS number.
 func (t *ASNTable) Len() int {
@@ -138,35 +153,37 @@ type asnBlock struct {
 	asn    uint32
 }
 
-// parseASNLine parses one line; false for a line without a block.
-func parseASNLine(line []byte) (asnBlock, bool, error) {
+// parseASNLine parses one line into its block and the AS name that follows
+// the number ("" when none); false for a line without a block.
+func parseASNLine(line []byte) (asnBlock, string, bool, error) {
 	line = bytes.TrimSpace(line)
 	if len(line) == 0 || line[0] == '#' {
-		return asnBlock{}, false, nil
+		return asnBlock{}, "", false, nil
 	}
 	fields := splitASNLine(line)
 	if len(fields) < 2 {
-		return asnBlock{}, false, errors.New("want a block and an AS number")
+		return asnBlock{}, "", false, errors.New("want a block and an AS number")
 	}
 	var b asnBlock
-	asnField := fields[1]
+	asnAt := 1
 	if p, err := netip.ParsePrefix(fields[0]); err == nil {
 		p = p.Masked()
 		b.lo, b.hi = p.Addr(), lastAddr(p)
 	} else {
 		if len(fields) < 3 {
-			return asnBlock{}, false, errors.New("want a prefix or a range")
+			return asnBlock{}, "", false, errors.New("want a prefix or a range")
 		}
 		lo, err1 := netip.ParseAddr(fields[0])
 		hi, err2 := netip.ParseAddr(fields[1])
 		if err := errors.Join(err1, err2); err != nil {
-			return asnBlock{}, false, err
+			return asnBlock{}, "", false, err
 		}
 		if lo.Is4() != hi.Is4() || hi.Less(lo) {
-			return asnBlock{}, false, errors.New("bad range")
+			return asnBlock{}, "", false, errors.New("bad range")
 		}
-		b.lo, b.hi, asnField = lo.WithZone(""), hi.WithZone(""), fields[2]
+		b.lo, b.hi, asnAt = lo.WithZone(""), hi.WithZone(""), 2
 	}
+	asnField := fields[asnAt]
 	if b.lo.Is4In6() && b.hi.Is4In6() {
 		b.lo, b.hi = b.lo.Unmap(), b.hi.Unmap()
 	}
@@ -175,26 +192,44 @@ func parseASNLine(line []byte) (asnBlock, bool, error) {
 	}
 	n, err := strconv.ParseUint(asnField, 10, 32)
 	if err != nil {
-		return asnBlock{}, false, fmt.Errorf("bad AS number %q", asnField)
+		return asnBlock{}, "", false, fmt.Errorf("bad AS number %q", asnField)
 	}
 	if n == 0 {
-		return asnBlock{}, false, nil
+		return asnBlock{}, "", false, nil
 	}
 	b.asn = uint32(n)
-	return b, true, nil
+	var name string
+	if asnAt+1 < len(fields) {
+		name = fields[asnAt+1]
+	}
+	return b, name, true, nil
 }
 
-// splitASNLine splits line at commas and tabs, keeping empty fields, and
-// trims blanks and double quotes from each field.
+// splitASNLine splits line at commas and tabs outside double quotes,
+// keeping empty fields, and trims blanks and the quotes from each field
+// ("" inside quotes is one quote).
 func splitASNLine(line []byte) []string {
 	if len(line) == 0 {
 		return nil
 	}
-	fields := strings.Split(strings.ReplaceAll(string(line), "\t", ","), ",")
-	for i, f := range fields {
-		fields[i] = strings.Trim(strings.TrimSpace(f), `"`)
+	var fields []string
+	var f strings.Builder
+	quoted := false
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case c == '"' && quoted && i+1 < len(line) && line[i+1] == '"':
+			f.WriteByte('"')
+			i++
+		case c == '"':
+			quoted = !quoted
+		case (c == ',' || c == '\t') && !quoted:
+			fields = append(fields, strings.TrimSpace(f.String()))
+			f.Reset()
+		default:
+			f.WriteByte(c)
+		}
 	}
-	return fields
+	return append(fields, strings.TrimSpace(f.String()))
 }
 
 // startsWithAddr reports whether line starts with an address or prefix.
