@@ -62,7 +62,7 @@ func TestReviewASNCompilePinsOpenError(t *testing.T) {
 	if err == nil {
 		t.Fatal("missing first file was not reported")
 	}
-	if m.Len() != 0 {
+	if m != nil && m.Len() != 0 {
 		t.Errorf("one compilation accepted %d rules after its file initially failed to open", m.Len())
 	}
 	if fsys.opens != 1 {
@@ -133,7 +133,7 @@ func BenchmarkReviewASNCompile32(b *testing.B) {
 	var data strings.Builder
 	rules := make([]string, 32)
 	for i := range rules {
-		fmt.Fprintf(&data, "192.0.2.%d/32,%d\n", i, 64500+i)
+		_, _ = fmt.Fprintf(&data, "192.0.2.%d/32,%d\n", i, 64500+i)
 		rules[i] = fmt.Sprintf("asn:%d", 64500+i)
 	}
 	fsys := &reviewASNVersionsFS{versions: []fstest.MapFS{reviewASNVersion(data.String(), 1)}}
