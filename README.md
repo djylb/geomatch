@@ -281,6 +281,10 @@ returns the name the file gives an AS number (the field after the number;
 quoted fields may hold commas). `ReadASN` reads a table
 from any reader.
 
+All `asn:` rules in one compilation use the same table or read error. A new
+compilation checks the file again, so replacing it cannot mix versions
+within one Matcher.
+
 An `asn:13335` rule (also `asn:AS13335`, and `asn:!13335` for the addresses
 outside) matches the addresses that the file maps to that AS number. It is an
 address rule like `geoip:`: names match it only once resolved. Without an ASN

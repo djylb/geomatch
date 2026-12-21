@@ -259,6 +259,7 @@ type fileBatch struct {
 	versions        map[string]*fileVersion
 	opened          map[fileKey]openedFile
 	requiredPrivate map[string]bool
+	asn             *asnRead // one ASN version or failure for the whole compile
 	handles         int
 }
 

@@ -178,10 +178,16 @@ func parseASNLine(line []byte) (asnBlock, string, bool, error) {
 		if err := errors.Join(err1, err2); err != nil {
 			return asnBlock{}, "", false, err
 		}
+		// A native and a mapped IPv4 endpoint still describe one IPv4
+		// range. Preserve genuinely IPv6 ranges that span mapped space.
+		if (lo.Is4() || lo.Is4In6()) && (hi.Is4() || hi.Is4In6()) {
+			lo, hi = lo.Unmap(), hi.Unmap()
+		}
+		lo, hi = lo.WithZone(""), hi.WithZone("")
 		if lo.Is4() != hi.Is4() || hi.Less(lo) {
 			return asnBlock{}, "", false, errors.New("bad range")
 		}
-		b.lo, b.hi, asnAt = lo.WithZone(""), hi.WithZone(""), 2
+		b.lo, b.hi, asnAt = lo, hi, 2
 	}
 	asnField := fields[asnAt]
 	if b.lo.Is4In6() && b.hi.Is4In6() {
@@ -338,6 +344,14 @@ type asnCache struct {
 	key  fileKey
 }
 
+// asnRead pins the result, including an opening or parsing error, for every
+// ASN rule of one compilation. The table is immutable and needs no open file.
+type asnRead struct {
+	cache  *asnCache
+	source *source
+	err    error
+}
+
 // ASN returns the ASNTable of the ASN file of g, read again when the file
 // changed since the last call. Reading or replacing it counts in
 // Generation as the other files do, and Check sees it change. It is
@@ -466,6 +480,18 @@ func addrFrom6(u [2]uint64) netip.Addr {
 // the file changed, and the file read as a source: nil without an ASN file,
 // without a version when the file could not be opened.
 func (g *GeoData) asnTable(v view) (*asnCache, *source, error) {
+	if v.batch == nil {
+		return g.readASNTable(v)
+	}
+	if v.batch.asn == nil {
+		c, src, err := g.readASNTable(v)
+		v.batch.asn = &asnRead{cache: c, source: src, err: err}
+	}
+	r := v.batch.asn
+	return r.cache, r.source, r.err
+}
+
+func (g *GeoData) readASNTable(v view) (*asnCache, *source, error) {
 	k := fileKey{name: v.cfg.ASN}
 	if k.name == "" {
 		return nil, nil, ErrNoGeoData
@@ -494,8 +520,8 @@ func (g *GeoData) asnTable(v view) (*asnCache, *source, error) {
 		return nil, src, fmt.Errorf("%w: AS number file larger than %d bytes", errGeoLimit, limit)
 	}
 	g.mu.Lock()
-	if c := g.asn; c != nil && c.key == k && sameVersion(c.info, version) {
-		if v.cfgGen == g.cfgGen && g.tracked[k] == nil {
+	if c := g.asn; v.cfgGen == g.cfgGen && c != nil && c.key == k && sameVersion(c.info, version) {
+		if g.tracked[k] == nil {
 			// evicted from tracking by other files: Check follows it again
 			if g.tracked == nil {
 				g.tracked = make(map[fileKey]*fileVersion)
