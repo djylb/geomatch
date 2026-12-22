@@ -343,7 +343,9 @@ func (c Compiler) compile(n int, read func(*ruleReader, int) (string, Rule, erro
 	if overflow != nil {
 		errs = append(errs, overflow)
 	}
-	return b.finish(), errs.err()
+	m := b.finish()
+	m.incomplete = len(errs) != 0
+	return m, errs.err()
 }
 
 // ruleReader parses the rules of one call, counting them for the limits.

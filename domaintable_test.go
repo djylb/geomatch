@@ -2,6 +2,7 @@ package geomatch
 
 import (
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -38,5 +39,36 @@ func TestDomainTableAgainstNaive(t *testing.T) {
 	}
 	if newDomainTable(nil) != nil {
 		t.Fatal("empty table")
+	}
+}
+
+// Compare the packed records and their merged form with direct suffix
+// lookup, including collisions, combined flags and a maximum-length name.
+func TestPackedDomainTable(t *testing.T) {
+	var a, b domainSet
+	names := make(map[string]uint8)
+	for i := range 5000 {
+		name := "n" + strconv.Itoa(i) + ".example"
+		f := uint8(i%3 + 1)
+		a.addName(name, f)
+		names[name] = f
+		if i%5 == 0 {
+			b.addName(name, nameSub)
+			names[name] |= nameSub
+		}
+	}
+	longest := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	b.addName(longest, nameExact)
+	names[longest] = nameExact
+	a.finish()
+	b.finish()
+	merged := mergeDomainSets([]*domainSet{&a, &b})
+	for name, f := range names {
+		for _, host := range []string{strings.ToUpper(name), "x." + name, name + ".invalid"} {
+			want := matchName(host, name, f)
+			if merged.match(host) != want || (a.match(host) || b.match(host)) != want {
+				t.Fatalf("wrong flags for %q, wanted %d", host, f)
+			}
+		}
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/djylb/geomatch"
@@ -235,4 +237,23 @@ func ExampleLevels_firstMatch() {
 	// 10.1.1.1 allowed by 10.1.0.0/16
 	// 10.2.1.1 denied by 10.0.0.0/8 (level 1)
 	// 192.0.2.1 allowed: no rule matched
+}
+
+func ExampleRouter_FlattenIP() {
+	r := geomatch.Router[string]{Default: "other", Routes: []geomatch.Route[string]{
+		{Matcher: geomatch.MustCompile([]string{"192.0.2.0/25"}), Target: "first"},
+		{Matcher: geomatch.MustCompile([]string{"192.0.2.0/24"}), Target: "second"},
+	}}
+	var current atomic.Pointer[geomatch.IPTable[string]]
+	err := r.PublishIP(&current)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	snapshot := current.Load()
+	fmt.Println(snapshot.FindIP(netip.MustParseAddr("192.0.2.1")))
+	fmt.Println(snapshot.Prefixes(func(d geomatch.Routed[string]) bool { return d.Target == "second" }))
+	// Output:
+	// first by 192.0.2.0/25 (route 0)
+	// [192.0.2.128/25]
 }

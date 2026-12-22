@@ -156,15 +156,19 @@ func (c *builder) addPorted(p probe) {
 	c.portRules++
 }
 
+func (b *ipSetBuilder) addRule(r *Rule) {
+	if r.Last.IsValid() {
+		b.addRange(r.Prefix.Addr(), r.Last)
+	} else {
+		b.addPrefix(r.Prefix)
+	}
+}
+
 func (c *builder) install(p probe) {
 	r := p.rule
 	switch r.Kind {
 	case RuleIP:
-		if r.Last.IsValid() {
-			c.ips.addRange(r.Prefix.Addr(), r.Last)
-		} else {
-			c.ips.addPrefix(r.Prefix)
-		}
+		c.ips.addRule(&r)
 	case RuleGeoIP, RuleASN, RuleGeoSite, RuleExt:
 		if p.geo != nil {
 			c.addGeoIPSet(p.geo, r.Negate)

@@ -242,6 +242,49 @@ In short:
 | a target per address, or rules in any priority order  | `Router[T]`                         |
 | any of these following geodata as it changes         | `Live` in place of a `Matcher`      |
 
+### Address tables
+
+Use `Router.FlattenIP` when many IP queries share the same routes. The result
+is an immutable `IPTable[T]`. Its `RouteIP` and `FindIP` use one binary search in
+the IPv4 or IPv6 table. The first matching route wins, and `FindIP` identifies
+the first matching rule within it. As with `Router.FindIP`, a rule requiring
+a port or domain cannot win. Keep using the router for queries with ports
+or names.
+
+```go
+var current atomic.Pointer[geomatch.IPTable[string]]
+
+if err := router.PublishIP(&current); err != nil {
+    return err
+}
+```
+
+Publish once before serving queries. Serialize updates, refresh any
+`Live` sources and call `PublishIP` again after successful changes. A table
+captures each source at build time. Stale data or skipped rules cause
+`FlattenIP` to fail, leaving the published table in place. Load once to
+use the same generation for lookup and prefix selection.
+
+```go
+table := current.Load()
+decision := table.FindIP(ip)
+prefixes := table.Prefixes(func(d geomatch.Routed[string]) bool {
+    return d.Target == "direct" && d.Rule.Kind() == geomatch.RuleGeoIP
+})
+```
+
+This selects only addresses won by a matching GeoIP rule. Earlier exceptions
+are already removed. Adjacent selections merge before conversion to CIDR.
+The default is excluded even when it has the selected target. Pass nil to
+select every matched address. Unmap IPv4-mapped addresses before checking
+prefix membership.
+
+Table storage grows with rule boundaries. Each change stores an address
+and a rule index, including a change back to the default. Rule views keep
+the source probes alive. Domain sets store names, lengths and match flags
+together, with one hash table of offsets. Lookups compare the full text
+to resolve collisions.
+
 ### Geodata
 
 ```go
@@ -267,6 +310,14 @@ set of failed opens is also checked for recovery. `GeoData.LoadIP`, `LoadSite`,
 `SiteCodes` and `SiteAttrs` read the files directly, for example to list the
 categories and attributes a geosite file offers; they name files as `ext:`
 rules do.
+
+For diagnostics, `geo.IPCategories("", ip)` and
+`geo.SiteCategories("", host)` list all matching codes in the respective
+files, including categories absent from the router. The first argument
+can also name a file as in `IPCodes` or `SiteCodes`. These calls may read
+the entire file and return an error if any entry fails to load. Use
+`ASNTable.Lookup` for the originating AS number and `FindIP` or
+`FindDomain` for the actual routing decision.
 
 ### AS numbers
 

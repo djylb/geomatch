@@ -31,17 +31,18 @@ import (
 // pass it. Use Policy{Allow: m}. Rules without ports
 // match every query as before.
 type Matcher struct {
-	ipSets    []*ipSet      // address rules, then geoip entries shared through GeoData
-	inverse   []*ipSet      // geoip:!code, asn:!number and reverse_match entries
-	domSets   []*domainSet  // domain rules, then geosite entries shared through GeoData
-	ports     *portIndex    // the rules with ports, or nil
-	explain   *explainIndex // finds the first rule that matches, for Find
-	probes    []probe       // one per compiled rule, in order, for Find
-	snapshot                // the geodata it was compiled from, for Stale
-	ipRules   int
-	domRules  int
-	portRules int
-	anyAddr   bool // of a Matcher of ports: a port rule matches every address
+	ipSets     []*ipSet      // address rules, then geoip entries shared through GeoData
+	inverse    []*ipSet      // geoip:!code, asn:!number and reverse_match entries
+	domSets    []*domainSet  // domain rules, then geosite entries shared through GeoData
+	ports      *portIndex    // the rules with ports, or nil
+	explain    *explainIndex // finds the first rule that matches, for Find
+	probes     []probe       // one per compiled rule, in order, for Find
+	snapshot                 // the geodata it was compiled from, for Stale
+	ipRules    int
+	domRules   int
+	portRules  int
+	incomplete bool // compilation skipped one or more rules
+	anyAddr    bool // of a Matcher of ports: a port rule matches every address
 }
 
 // Match reports whether addr matches: its host, as HostOf extracts it, is

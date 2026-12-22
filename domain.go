@@ -171,10 +171,10 @@ func mergeDomainSets(sets []*domainSet) *domainSet {
 	m := &domainSet{}
 	for _, s := range sets {
 		if t := s.table; t != nil {
-			start := 0
-			for i, end := range t.ends {
-				m.addName(t.data[start:end], t.flags[i])
-				start = end
+			for off := 0; off < len(t.data); {
+				name, flags := t.entry(off)
+				m.addName(name, flags)
+				off += 2 + len(name)
 			}
 		}
 		m.keywords = append(m.keywords, s.keywords...)
