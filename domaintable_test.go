@@ -91,3 +91,22 @@ func TestDomainPages(t *testing.T) {
 		}
 	}
 }
+
+// Check the size immediately above a power-of-two boundary. A matching
+// tag and starting slot must still require an exact text comparison.
+func TestDomainSlotBudget(t *testing.T) {
+	names := make(map[string]uint8, 9)
+	for i := range 9 {
+		names[strconv.Itoa(i)] = nameExact
+	}
+	table := newDomainTable(names)
+	if len(table.slots) != 14 {
+		t.Fatalf("got %d slots for %d names", len(table.slots), len(names))
+	}
+	for name := range names {
+		h := rollHash(name)
+		if table.lookup(h, name) != nameExact || table.lookup(h, "x") != 0 {
+			t.Fatalf("wrong collision result for %q", name)
+		}
+	}
+}

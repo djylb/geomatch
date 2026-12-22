@@ -29,11 +29,11 @@ func rollHash(s string) uint64 {
 // their rolling hash. Names are stored back to back in one buffer, so the
 // table takes a few bytes per name beyond the names themselves.
 type domainTable struct {
-	next  *domainTable
-	slots []uint32 // byte offset + 1, zero for an empty slot
-	data  string   // records of length, flags and name
-	shift uint
-	sub   bool
+	next    *domainTable
+	slots   []uint32 // hash tag and one-based offset, zero for an empty slot
+	data    string   // records of length, flags and name
+	tagMask uint32
+	sub     bool
 }
 
 // newDomainTable builds a table of names, each with its flags.
@@ -71,15 +71,16 @@ func packDomains(names map[string]uint8) *domainTable {
 	if len(names) == 0 {
 		return nil
 	}
-	// Round up to a power of two at a load factor of at most 1/2.
-	size := 1 << max(bits.Len(uint(2*len(names)-1)), 3)
-	t := &domainTable{slots: make([]uint32, size), shift: uint(64 - bits.TrailingZeros(uint(size)))}
 	n := 0
 	for name := range names {
 		if len(name) <= maxDomainLen {
 			n += 2 + len(name)
 		}
 	}
+	// Scale the hash to the exact slot count. Rounding to a power of two
+	// can double the index when a category grows by just one name.
+	size := len(names) + (len(names)+1)/2
+	t := &domainTable{slots: make([]uint32, size), tagMask: math.MaxUint32 << bits.Len(uint(n))}
 	var data strings.Builder
 	data.Grow(n)
 	var offset uint32
@@ -89,11 +90,11 @@ func packDomains(names map[string]uint8) *domainTable {
 		if nbytes > maxDomainLen {
 			continue
 		}
-		i := t.index(rollHash(name))
+		i, tag := t.index(rollHash(name))
 		for t.slots[i] != 0 {
-			i = (i + 1) & (nonNeg(size) - 1)
+			i = t.nextSlot(i)
 		}
-		t.slots[i] = offset + 1
+		t.slots[i] = tag | (offset + 1)
 		length := byte(nbytes)
 		offset += 2 + uint32(length)
 		data.WriteByte(length)
@@ -109,19 +110,32 @@ func (t *domainTable) entry(off int) (string, uint8) {
 	return t.data[off+2 : off+2+int(t.data[off])], t.data[off+1]
 }
 
-func (t *domainTable) index(h uint64) uint64 {
-	return (h * 0x9e3779b97f4a7c15) >> t.shift
+// Unused offset bits hold a tag to reject collisions before reading
+// the name. The tag can be empty for a large page. Always check the text.
+func (t *domainTable) index(h uint64) (uint64, uint32) {
+	h *= 0x9e3779b97f4a7c15
+	return ((h >> 32) * nonNeg(len(t.slots))) >> 32, uint32(h&math.MaxUint32) & t.tagMask
+}
+
+func (t *domainTable) nextSlot(i uint64) uint64 {
+	if i+1 == nonNeg(len(t.slots)) {
+		return 0
+	}
+	return i + 1
 }
 
 // lookup returns the flags of name, whose rolling hash is h, or 0.
 func (t *domainTable) lookup(h uint64, name string) uint8 {
-	mask := nonNeg(len(t.slots)) - 1
-	for i := t.index(h); ; i = (i + 1) & mask {
+	i, tag := t.index(h)
+	for ; ; i = t.nextSlot(i) {
 		slot := t.slots[i]
 		if slot == 0 {
 			return 0
 		}
-		stored, flags := t.entry(int(slot - 1))
+		if slot&t.tagMask != tag {
+			continue
+		}
+		stored, flags := t.entry(int((slot &^ t.tagMask) - 1))
 		if strings.EqualFold(stored, name) {
 			return flags
 		}
