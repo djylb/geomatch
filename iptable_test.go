@@ -1,6 +1,7 @@
 package geomatch
 
 import (
+	"errors"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
@@ -9,20 +10,13 @@ import (
 	"testing/fstest"
 )
 
-func sequential(r Router[int], ip netip.Addr) Routed[int] {
-	for i := range r.Routes {
-		m := r.Routes[i].matcher()
-		if m == nil {
-			continue
-		}
-		for j := range m.probes {
-			p := &m.probes[j]
-			if p.match(ipTarget(ip)) {
-				return Routed[int]{Target: r.Routes[i].Target, Index: i, Matched: true, Rule: RuleView{&p.rule}}
-			}
-		}
+func TestNilIPTable(t *testing.T) {
+	var current atomic.Pointer[IPTable[int]]
+	table := current.Load()
+	ip := netip.IPv6Unspecified()
+	if got := table.FindIP(ip); got != (Routed[int]{Index: -1}) || table.RouteIP(ip) != 0 || table.Prefixes(nil) != nil {
+		t.Fatalf("unexpected result before publication: %v", got)
 	}
-	return Routed[int]{Target: r.Default, Index: -1}
 }
 
 func TestFlattenIP(t *testing.T) {
@@ -69,24 +63,55 @@ func checkTable(t *testing.T, r Router[int], ips []netip.Addr) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(table.v4) != cap(table.v4) || len(table.v6) != cap(table.v6) || len(table.rules) != cap(table.rules) {
+		t.Fatal("table retained spare capacity")
+	}
 	keep := func(d Routed[int]) bool { return d.Target == 1 }
 	prefixes := table.Prefixes(keep)
+	checkCover(t, prefixes)
+	all := table.Prefixes(nil)
+	checkCover(t, all)
 	for _, ip := range ips {
-		want := sequential(r, ip)
-		if got := table.FindIP(ip); got != want || table.RouteIP(ip) != want.Target {
+		want := r.FindIP(ip)
+		if got := table.FindIP(ip); got != want || table.RouteIP(ip) != r.RouteIP(ip) {
 			t.Fatalf("%v: got %v, want %v", ip, got, want)
 		}
-		if slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(normalAddr(ip)) }) != (want.Matched && keep(want)) {
+		addr := ip.Unmap().WithZone("")
+		covers := func(p netip.Prefix) bool { return p.Contains(addr) }
+		if slices.ContainsFunc(all, covers) != want.Matched || slices.ContainsFunc(prefixes, covers) != (want.Matched && keep(want)) {
 			t.Fatalf("wrong prefix coverage at %v: %v", ip, want)
 		}
 	}
 }
 
-func TestIPTableCategories(t *testing.T) {
-	g := NewGeoData(GeoFiles{IP: "ip", ASN: "as", FS: fstest.MapFS{
+func checkCover(t *testing.T, ps []netip.Prefix) {
+	t.Helper()
+	for i, p := range ps {
+		if !p.IsValid() || p != p.Masked() {
+			t.Fatalf("invalid prefix %v", p)
+		}
+		if i == 0 {
+			continue
+		}
+		prev := ps[i-1]
+		if !prev.Addr().Less(p.Addr()) || prev.Overlaps(p) {
+			t.Fatalf("unordered or overlapping: %v %v", prev, p)
+		}
+		if n := p.Bits(); n > 0 && prev.Bits() == n && netip.PrefixFrom(p.Addr(), n-1).Masked().Contains(prev.Addr()) {
+			t.Fatalf("mergeable siblings: %v %v", prev, p)
+		}
+	}
+}
+
+func tableGeoData() *GeoData {
+	return NewGeoData(GeoFiles{IP: "ip", ASN: "as", FS: fstest.MapFS{
 		"ip": {Data: encodeDat(datEntry{code: "A", cidrs: []string{"192.0.2.0/24", "2001:db8::/32"}}, datEntry{code: "B", cidrs: []string{"192.0.2.128/25"}, inverse: true}, datEntry{code: "EMPTY"})},
 		"as": {Data: []byte("192.0.2.0/25,64500\n192.0.2.0/26,64501\n")},
 	}})
+}
+
+func TestIPTableCategories(t *testing.T) {
+	g := tableGeoData()
 	ip := netip.MustParseAddr("192.0.2.1")
 	mapped := netip.AddrFrom16(ip.As16())
 	codes, err := g.IPCategories("", mapped)
@@ -142,7 +167,7 @@ func TestIPTableUpdate(t *testing.T) {
 	old := current.Load()
 	ip := netip.MustParseAddr("192.0.2.1")
 	g.SetFiles(files("2001:db8::/32"))
-	if r.PublishIP(&current) == nil || current.Load() != old {
+	if err = r.PublishIP(&current); !errors.Is(err, ErrStaleGeoData) || !errors.Is(err, ErrGeoData) || errors.Is(err, ErrSkippedRules) || current.Load() != old {
 		t.Fatal("published stale data")
 	}
 	if ok, e := l.Refresh(); !ok || e != nil {
@@ -151,7 +176,11 @@ func TestIPTableUpdate(t *testing.T) {
 	if err = r.PublishIP(&current); err != nil || current.Load().RouteIP(ip) != 0 || old.RouteIP(ip) != 1 {
 		t.Fatal("snapshot changed", err)
 	}
-	if l.Update([]string{"geoip:missing"}) == nil || r.PublishIP(&current) == nil || current.Load().RouteIP(ip) != 0 {
+	old = current.Load()
+	if l.Update([]string{"192.0.2.1", "geoip:missing"}) == nil {
+		t.Fatal("missing data accepted")
+	}
+	if err = r.PublishIP(&current); !errors.Is(err, ErrSkippedRules) || errors.Is(err, ErrStaleGeoData) || current.Load() != old {
 		t.Fatal("published incomplete rules")
 	}
 	if l.Update([]string{"192.0.2.1"}) != nil || r.PublishIP(&current) != nil || current.Load().RouteIP(ip) != 1 {
@@ -172,5 +201,75 @@ func TestSiteCategories(t *testing.T) {
 	}
 	if _, err = g.SiteCategories("missing", "x.example"); err == nil {
 		t.Fatal("missing data")
+	}
+}
+
+// Exercise the first and last 256 addresses of each family. Include
+// mapped and scoped forms of the same samples in every comparison.
+func TestMixedIPTable(t *testing.T) {
+	rng := rand.New(rand.NewPCG(101, 303))
+	g := tableGeoData()
+	var windows [4][256]netip.Addr
+	ips := make([]netip.Addr, 0, 2*len(windows)*len(windows[0])+256)
+	for i := range windows {
+		width := 32
+		if i >= 2 {
+			width = 128
+		}
+		for j := range windows[i] {
+			v := u128{lo: uint64(j)}
+			if i%2 != 0 {
+				v = hostMask128(0)
+				v.lo -= uint64(255 - j)
+			}
+			ip := addrOf(v, width)
+			windows[i][j] = ip
+			if ip.Is4() {
+				ips = append(ips, ip, netip.AddrFrom16(ip.As16()))
+			} else {
+				ips = append(ips, ip, ip.WithZone("z"))
+			}
+		}
+	}
+	for i := range 256 {
+		ips = append(ips, netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}))
+	}
+	extras := []string{"geoip:A", "geoip:!A", "geoip:B", "geoip:!B", "asn:64500", "asn:!64501", "asn:64501:80", "*:443", "geoip:!A:53"}
+	for round := range 32 {
+		var set IPSet
+		r := Router[int]{Default: -1, Routes: []Route[int]{{}, {Matcher: &set, Target: 1}}}
+		for i := range windows {
+			w := &windows[i]
+			set.Add(netip.PrefixFrom(w[rng.IntN(len(w))], w[0].BitLen()-rng.IntN(6)))
+		}
+		for range 1 + rng.IntN(8) {
+			count := rng.IntN(6) + 1
+			rules := make([]string, 0, count)
+			for range count {
+				w := &windows[rng.IntN(len(windows))]
+				lo, hi := rng.IntN(len(w)), rng.IntN(len(w))
+				a, b := w[min(lo, hi)], w[max(lo, hi)]
+				switch rng.IntN(4) {
+				case 0:
+					rules = append(rules, a.String()+"-"+b.String())
+				case 1:
+					rules = append(rules, netip.PrefixFrom(a, a.BitLen()-rng.IntN(9)).Masked().String())
+				default:
+					rules = append(rules, extras[rng.IntN(len(extras))])
+				}
+			}
+			r.Routes = append(r.Routes, Route[int]{Matcher: mustCompile(g, rules), Target: rng.IntN(3)})
+		}
+		rng.Shuffle(len(r.Routes), func(i, j int) { r.Routes[i], r.Routes[j] = r.Routes[j], r.Routes[i] })
+		samples := slices.Clone(ips)
+		for range 16 {
+			v := u128{hi: rng.Uint64(), lo: rng.Uint64()}
+			samples = append(samples, addrOf(v, 32), addrOf(v, 128))
+		}
+		checkTable(t, r, samples)
+		if round%4 == 0 {
+			set.Remove(set.Prefixes()...)
+			checkTable(t, r, samples)
+		}
 	}
 }

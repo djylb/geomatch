@@ -41,6 +41,15 @@ var (
 	ErrCodeNotFound = classed("code not found in geodata file", ErrGeoData)
 )
 
+var (
+	// ErrSkippedRules reports that a route was only partially compiled.
+	// Fix the errors reported by the compiler before rebuilding the table.
+	ErrSkippedRules = errors.New("geomatch: route has skipped rules")
+	// ErrStaleGeoData reports that a route needs fresh geodata. Refresh
+	// its Live or recompile its Matcher and retry. It is an ErrGeoData.
+	ErrStaleGeoData = classed("geomatch: stale geodata", ErrGeoData)
+)
+
 // KindError is the cause of a rule whose kind Compiler.Kinds leaves out,
 // with the kind read and the kinds allowed, for messages such as "only IP
 // rules are allowed here". It is an ErrKindDisabled and an ErrInvalidRule.

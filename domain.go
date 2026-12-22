@@ -70,7 +70,7 @@ func (d *domainSet) match(host string) bool {
 	if !d.active || host == "" {
 		return false
 	}
-	if d.table != nil && d.table.match(host) {
+	if d.table.match(host) {
 		return true
 	}
 	if d.index != nil && d.matchIndexed(host, func(i int) bool { return d.regexps[i].MatchString(host) }) {
@@ -170,7 +170,7 @@ func (d *domainSet) addDomain(dom Domain, re *hostRegexp) {
 func mergeDomainSets(sets []*domainSet) *domainSet {
 	m := &domainSet{}
 	for _, s := range sets {
-		if t := s.table; t != nil {
+		for t := s.table; t != nil; t = t.next {
 			for off := 0; off < len(t.data); {
 				name, flags := t.entry(off)
 				m.addName(name, flags)

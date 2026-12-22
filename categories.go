@@ -9,14 +9,15 @@ import (
 // IPCategories returns all codes in the named geoip file that match ip,
 // including reverse matches, sorted as in IPCodes. Use an empty file name
 // for the configured file. Only entries in the file are considered.
-// This diagnostic operation can read the entire file.
+// Use this full-file scan for diagnostics, outside the per-flow routing path.
 func (g *GeoData) IPCategories(file string, ip netip.Addr) ([]string, error) {
 	return g.categories(file, kindIP, ipTarget(ip))
 }
 
 // SiteCategories returns all codes in the named geosite file that match
 // host, sorted as in SiteCodes. It uses the same normalization as MatchDomain
-// and no attribute filter. This diagnostic operation can read the entire file.
+// and no attribute filter. Use this full-file scan for diagnostics, outside
+// the per-flow routing path.
 func (g *GeoData) SiteCategories(file, host string) ([]string, error) {
 	return g.categories(file, kindSite, domainTarget(host))
 }

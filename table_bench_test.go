@@ -132,3 +132,25 @@ func measureRegion(b *testing.B, files GeoFiles, code string) {
 	b.ReportMetric(float64(matcherBytes), "matcher-B")
 	b.ReportMetric(float64(retained), "live-B")
 }
+
+// BenchmarkDomainMiss probes a range of absent suffixes in a large set.
+// Report the actual load factor after rounding to a power of two.
+func BenchmarkDomainMiss(b *testing.B) {
+	names := make(map[string]uint8, 170000)
+	for i := range 170000 {
+		names["site"+strconv.Itoa(i)+".example"] = nameExact | nameSub
+	}
+	table := newDomainTable(names)
+	hosts := make([]string, 4096)
+	for i := range hosts {
+		hosts[i] = "x.site" + strconv.Itoa(i+len(names)) + ".example"
+	}
+	i := 0
+	for b.Loop() {
+		if table.match(hosts[i%len(hosts)]) {
+			b.Fatal("unexpected match")
+		}
+		i++
+	}
+	b.ReportMetric(float64(len(names))/float64(len(table.slots)), "load")
+}

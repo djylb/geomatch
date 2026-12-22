@@ -259,11 +259,22 @@ if err := router.PublishIP(&current); err != nil {
 }
 ```
 
-Publish once before serving queries. Serialize updates, refresh any
-`Live` sources and call `PublishIP` again after successful changes. A table
-captures each source at build time. Stale data or skipped rules cause
-`FlattenIP` to fail, leaving the published table in place. Load once to
-use the same generation for lookup and prefix selection.
+Serialize updates and call `PublishIP` after changing rules or refreshing
+sources. Rules and their data take effect as one generation. Even one
+skipped rule in any route rejects the entire table. A failed publication
+leaves the previous table in place. Use `errors.Is` on the error from
+`FlattenIP` or `PublishIP` to decide what to do.
+
+- For `geomatch.ErrSkippedRules`, inspect the compiler errors or `Live.Err()`,
+  correct the rules or missing data and compile again.
+- For `geomatch.ErrStaleGeoData`, refresh the affected `Live` sources or
+  recompile the matchers, then retry publication.
+
+Before the first successful publication, `current.Load()` returns nil.
+A nil table returns the zero target, an unmatched decision with index -1
+and no prefixes. Publish before serving traffic if the configured default
+must apply. Load once to use the same generation for lookup and prefix
+selection.
 
 ```go
 table := current.Load()
@@ -314,8 +325,8 @@ rules do.
 For diagnostics, `geo.IPCategories("", ip)` and
 `geo.SiteCategories("", host)` list all matching codes in the respective
 files, including categories absent from the router. The first argument
-can also name a file as in `IPCodes` or `SiteCodes`. These calls may read
-the entire file and return an error if any entry fails to load. Use
+can also name a file as in `IPCodes` or `SiteCodes`. Keep both calls off the per-flow routing path.
+They may read the entire file and return an error if any entry fails to load. Use
 `ASNTable.Lookup` for the originating AS number and `FindIP` or
 `FindDomain` for the actual routing decision.
 

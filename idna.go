@@ -33,9 +33,11 @@ func normalHost(host string) (string, bool) {
 	return name, true
 }
 
+const maxDomainLen = 253
+
 // validName checks DNS text lengths and label boundaries; underscores are supported.
 func validName(host string) bool {
-	if len(host) == 0 || len(host) > 253 {
+	if len(host) == 0 || len(host) > maxDomainLen {
 		return false
 	}
 	n := 0

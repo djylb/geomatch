@@ -3,15 +3,17 @@ package geomatch
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"sort"
 	"sync/atomic"
 )
 
-// IPTable is an immutable snapshot of Router.FindIP. Its zero value
-// returns the zero target. Each family has a sorted list of changes
-// in the winning rule, including transitions back to the default.
+// IPTable is an immutable snapshot of Router.FindIP. Its zero value and a nil
+// receiver both return the zero target and no prefixes. Each family has a
+// sorted list of changes in the winning rule, including transitions back
+// to the default.
 type IPTable[T any] struct {
 	fallback T
 	rules    []Routed[T]
@@ -21,7 +23,7 @@ type IPTable[T any] struct {
 
 type boundary[K comparable] struct {
 	start K
-	rule  int
+	rule  int32
 }
 
 // PublishIP builds a fresh table and atomically replaces current on success.
@@ -38,21 +40,23 @@ func (r Router[T]) PublishIP(current *atomic.Pointer[IPTable[T]]) error {
 
 // FlattenIP takes one Matcher per route and builds a table for queries
 // without ports. Domain and port conditions cannot match such queries.
-// A stale or partially compiled Matcher fails the build. After updating
-// the sources, call PublishIP to replace a shared table.
+// Even one skipped rule rejects the entire build with ErrSkippedRules.
+// ErrStaleGeoData means a source needs refreshing before retrying.
+// After updating the sources, call PublishIP to replace a shared table.
 func (r Router[T]) FlattenIP() (*IPTable[T], error) {
 	t := &IPTable[T]{fallback: r.Default}
 	sources := make([]*Matcher, len(r.Routes))
 	seen := make(map[geoIPSet]bool)
 	var sets []*geoIPSet
 	var n4, n6 int
+	var count int32
 	for i := range r.Routes {
 		m := r.Routes[i].matcher()
 		if m == nil {
 			continue
 		}
 		if m.incomplete {
-			return nil, fmt.Errorf("geomatch: route %d has skipped rules", i)
+			return nil, fmt.Errorf("%w (route %d)", ErrSkippedRules, i)
 		}
 		sources[i] = m
 		for j := range m.probes {
@@ -84,6 +88,11 @@ func (r Router[T]) FlattenIP() (*IPTable[T], error) {
 			default:
 				continue
 			}
+			// The default uses the first index past the last rule.
+			if count == math.MaxInt32 {
+				return nil, fmt.Errorf("geomatch: too many address rules: %w", ErrLimit)
+			}
+			count++
 			sets = append(sets, p.geo)
 			t.rules = append(t.rules, Routed[T]{Target: r.Routes[i].Target, Index: i, Matched: true, Rule: RuleView{&p.rule}})
 		}
@@ -92,7 +101,8 @@ func (r Router[T]) FlattenIP() (*IPTable[T], error) {
 	t.v4 = make([]boundary[uint32], 0, n4)
 	t.v6 = make([]boundary[u128], 0, n6)
 	var single ipSetBuilder
-	for id, geo := range sets {
+	for id := range count {
+		geo := sets[id]
 		rule := t.rules[id].Rule.rule
 		if geo != nil {
 			t.add(geo.set.v4, geo.set.v6, id, geo.inverse != rule.Negate)
@@ -102,11 +112,12 @@ func (r Router[T]) FlattenIP() (*IPTable[T], error) {
 			t.add(single.v4, single.v6, id, false)
 		}
 	}
-	t.v4 = sweep(t.v4, len(t.rules), cmp.Compare[uint32])
-	t.v6 = sweep(t.v6, len(t.rules), u128.cmp)
+	t.rules = tight(t.rules)
+	t.v4 = sweep(t.v4, count, cmp.Compare[uint32])
+	t.v6 = sweep(t.v6, count, u128.cmp)
 	for i, m := range sources {
 		if m.Stale() {
-			return nil, fmt.Errorf("%w: route %d has stale geodata", ErrGeoData, i)
+			return nil, fmt.Errorf("%w (route %d)", ErrStaleGeoData, i)
 		}
 	}
 	return t, nil
@@ -114,7 +125,7 @@ func (r Router[T]) FlattenIP() (*IPTable[T], error) {
 
 // The ranges of a rule are disjoint. Toggle at each start and just past
 // each end, with one extra toggle at zero for a complement.
-func (t *IPTable[T]) add(v4 []range4, v6 []range6, id int, inverse bool) {
+func (t *IPTable[T]) add(v4 []range4, v6 []range6, id int32, inverse bool) {
 	if inverse {
 		t.v4 = append(t.v4, boundary[uint32]{0, id})
 		t.v6 = append(t.v6, boundary[u128]{u128{}, id})
@@ -136,19 +147,19 @@ func (t *IPTable[T]) add(v4 []range4, v6 []range6, id int, inverse bool) {
 // sweep maintains a tournament tree. Each leaf is its rule number
 // while active and n otherwise. The root is the first active rule.
 // Process ties together before writing the new winner in place.
-func sweep[K comparable](events []boundary[K], n int, compare func(K, K) int) []boundary[K] {
+func sweep[K comparable](events []boundary[K], n int32, compare func(K, K) int) []boundary[K] {
 	if len(events) == 0 {
 		return nil
 	}
 	slices.SortFunc(events, func(a, b boundary[K]) int { return compare(a.start, b.start) })
-	tree := make([]int, 2*n)
+	tree := make([]int32, 2*int(n))
 	for i := range tree {
 		tree[i] = n
 	}
 	out := events[:0]
 	prev := n
 	for i, e := range events {
-		j := n + e.rule
+		j := int(n) + int(e.rule)
 		if tree[j] == n {
 			tree[j] = e.rule
 		} else {
@@ -166,14 +177,24 @@ func sweep[K comparable](events []boundary[K], n int, compare func(K, K) int) []
 			out = append(out, boundary[K]{e.start, prev})
 		}
 	}
-	if len(out) < cap(out)/2 {
-		return slices.Clone(out)
+	return tight(out)
+}
+
+// A full slice expression alone would retain the scratch space.
+func tight[E any](s []E) []E {
+	if len(s) == cap(s) {
+		return s
 	}
+	out := make([]E, len(s))
+	copy(out, s)
 	return out
 }
 
 // FindIP reports the first matching route and rule, or the default.
 func (t *IPTable[T]) FindIP(ip netip.Addr) Routed[T] {
+	if t == nil {
+		return Routed[T]{Index: -1}
+	}
 	ip = normalAddr(ip)
 	id := len(t.rules)
 
@@ -181,13 +202,13 @@ func (t *IPTable[T]) FindIP(ip netip.Addr) Routed[T] {
 		v := v4Uint(ip)
 		i := sort.Search(len(t.v4), func(i int) bool { return t.v4[i].start > v })
 		if i > 0 {
-			id = t.v4[i-1].rule
+			id = int(t.v4[i-1].rule)
 		}
 	} else if ip.Is6() {
 		v := u128From(ip)
 		i := sort.Search(len(t.v6), func(i int) bool { return t.v6[i].start.cmp(v) > 0 })
 		if i > 0 {
-			id = t.v6[i-1].rule
+			id = int(t.v6[i-1].rule)
 		}
 	}
 	if id < len(t.rules) {
@@ -203,13 +224,16 @@ func (t *IPTable[T]) RouteIP(ip netip.Addr) T { return t.FindIP(ip).Target }
 // rule passes keep. A nil keep selects every matched address. The default
 // is always excluded. Treat mapped addresses as IPv4 before testing a prefix.
 func (t *IPTable[T]) Prefixes(keep func(Routed[T]) bool) []netip.Prefix {
+	if t == nil {
+		return nil
+	}
 	selected := make([]bool, len(t.rules)+1)
 	for i := range t.rules {
 		selected[i] = keep == nil || keep(t.rules[i])
 	}
 	var out []netip.Prefix
 	var first netip.Addr
-	visit := func(start netip.Addr, id int) {
+	visit := func(start netip.Addr, id int32) {
 		if selected[id] {
 			if !first.IsValid() {
 				first = start

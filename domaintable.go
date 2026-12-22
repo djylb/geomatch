@@ -1,6 +1,7 @@
 package geomatch
 
 import (
+	"math"
 	"math/bits"
 	"strings"
 )
@@ -28,34 +29,74 @@ func rollHash(s string) uint64 {
 // their rolling hash. Names are stored back to back in one buffer, so the
 // table takes a few bytes per name beyond the names themselves.
 type domainTable struct {
-	slots []int  // byte offset + 1, zero for an empty slot
-	data  string // records of length, flags and name
+	next  *domainTable
+	slots []uint32 // byte offset + 1, zero for an empty slot
+	data  string   // records of length, flags and name
 	shift uint
 	sub   bool
 }
 
 // newDomainTable builds a table of names, each with its flags.
 func newDomainTable(names map[string]uint8) *domainTable {
+	// Even a maximum-length record must fit its offset, including the
+	// one-based slot encoding. Split exceptionally large sets into pages.
+	const perPage = min(math.MaxUint32, math.MaxInt) / (2 + maxDomainLen)
+	return domainPages(names, perPage)
+}
+
+func domainPages(names map[string]uint8, perPage int) *domainTable {
+	if len(names) <= perPage {
+		return packDomains(names)
+	}
+	var first *domainTable
+	page := make(map[string]uint8)
+	flush := func() {
+		if t := packDomains(page); t != nil {
+			t.next = first
+			first = t
+		}
+		clear(page)
+	}
+	for name, f := range names {
+		page[name] = f
+		if len(page) == perPage {
+			flush()
+		}
+	}
+	flush()
+	return first
+}
+
+func packDomains(names map[string]uint8) *domainTable {
 	if len(names) == 0 {
 		return nil
 	}
-	// Round up to a power of two at a load factor of at most 2/3.
-	size := 1 << max(bits.Len(uint(len(names)+(len(names)-1)/2)), 3)
-	t := &domainTable{slots: make([]int, size), shift: uint(64 - bits.TrailingZeros(uint(size)))}
+	// Round up to a power of two at a load factor of at most 1/2.
+	size := 1 << max(bits.Len(uint(2*len(names)-1)), 3)
+	t := &domainTable{slots: make([]uint32, size), shift: uint(64 - bits.TrailingZeros(uint(size)))}
 	n := 0
 	for name := range names {
-		n += 2 + len(name)
+		if len(name) <= maxDomainLen {
+			n += 2 + len(name)
+		}
 	}
 	var data strings.Builder
 	data.Grow(n)
+	var offset uint32
 	for name, f := range names {
+		// An overlong name can never match a normalized query.
+		nbytes := nonNeg(len(name))
+		if nbytes > maxDomainLen {
+			continue
+		}
 		i := t.index(rollHash(name))
 		for t.slots[i] != 0 {
 			i = (i + 1) & (nonNeg(size) - 1)
 		}
-		t.slots[i] = data.Len() + 1
-		// Normalized DNS names fit in 253 bytes.
-		data.WriteByte(byte(len(name) & 255))
+		t.slots[i] = offset + 1
+		length := byte(nbytes)
+		offset += 2 + uint32(length)
+		data.WriteByte(length)
 		data.WriteByte(f)
 		data.WriteString(name)
 		t.sub = t.sub || f&nameSub != 0
@@ -80,7 +121,7 @@ func (t *domainTable) lookup(h uint64, name string) uint8 {
 		if slot == 0 {
 			return 0
 		}
-		stored, flags := t.entry(slot - 1)
+		stored, flags := t.entry(int(slot - 1))
 		if strings.EqualFold(stored, name) {
 			return flags
 		}
@@ -91,6 +132,15 @@ func (t *domainTable) lookup(h uint64, name string) uint8 {
 // name with nameSub. It hashes the host once, from the end, looking up each
 // suffix that follows a dot as it goes.
 func (t *domainTable) match(host string) bool {
+	for page := t; page != nil; page = page.next {
+		if page.matchPage(host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *domainTable) matchPage(host string) bool {
 	var h uint64
 	for i := len(host) - 1; i >= 0; i-- {
 		c := foldByte(host[i])

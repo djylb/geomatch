@@ -72,3 +72,22 @@ func TestPackedDomainTable(t *testing.T) {
 		}
 	}
 }
+
+func TestPackedNameBounds(t *testing.T) {
+	over := strings.Repeat("a", 256)
+	table := newDomainTable(map[string]uint8{over: nameExact, over[:254]: nameSub, "ok": nameExact})
+	if !table.match("OK") || table.match(over) || len(table.data) != 4 {
+		t.Fatal("overlong name entered the packed records")
+	}
+}
+
+func TestDomainPages(t *testing.T) {
+	names := map[string]uint8{"alpha": nameExact, "beta": nameSub, "gamma": nameExact}
+	set := &domainSet{table: domainPages(names, 1), active: true}
+	merged := mergeDomainSets([]*domainSet{set})
+	for _, host := range []string{"alpha", "x.beta", "gamma"} {
+		if !set.match(host) || !merged.match(host) {
+			t.Fatal("missing paged entry", host)
+		}
+	}
+}
