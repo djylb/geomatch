@@ -50,6 +50,10 @@
 // written as URLs. Rules but regexp: and ext ones may end in ports, as in
 // example.com:443 or 10.0.0.0/8:22,3389, which queries with a port match;
 // 10.0.0.1-10.0.0.50 is an address range, and *:25 every address on a port.
+// An IPv6 address with ports needs brackets: [2001:db8::1]:443.
+//
+// A misspelt kind, such as ful:example.com, is an error and not a keyword, and
+// so is a rule that no host could match.
 //
 // Compile compiles rules without geodata. A Compiler reads geodata, and can
 // allow only some rule kinds, keep ext: rules to local files and limit the

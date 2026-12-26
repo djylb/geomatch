@@ -29,7 +29,7 @@ import (
 // Policy's Allow list reads both the other way round. So do not use a bare
 // Matcher with port rules as an allowlist: a port that cannot be read would
 // pass it. Use Policy{Allow: m}. Rules without ports
-// match every query as before.
+// match every port.
 type Matcher struct {
 	ipSets     []*ipSet      // address rules, then geoip entries shared through GeoData
 	inverse    []*ipSet      // geoip:!code, asn:!number and reverse_match entries

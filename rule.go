@@ -205,7 +205,7 @@ func isPortList(s string) bool {
 // parsePlainPorts parses a rule without a kind, with its ports.
 func parsePlainPorts(s string, plain RuleKind) (Rule, error) {
 	if strings.HasPrefix(s, "//") || strings.Contains(s, "://") {
-		// A URL: its host, as before, and its port if it has one.
+		// A URL: its host, and its port if it has one.
 		a := scanAuthority(s)
 		r, err := parseAuthorityRule(a, plain)
 		if err != nil {

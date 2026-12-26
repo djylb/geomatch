@@ -300,7 +300,7 @@ func schemePort(scheme string) int32 {
 }
 
 // portIndex holds the rules of a Matcher that have ports, so that a Matcher
-// without them is queried as before. Rules with the same ports form a
+// without them costs nothing extra. Rules with the same ports form a
 // group, compiled without their ports; the ports of all groups split the
 // port space into intervals, and each interval lists the groups whose ports
 // hold it, so that a query looks up its port's interval by binary search and
