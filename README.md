@@ -361,6 +361,7 @@ the AS number of the most specific block holding an address, and
 returns the name the file gives an AS number (the field after the number;
 quoted fields may hold commas). `ReadASN` reads a table
 from any reader.
+`ASNTable.Entries` iterates the effective address ranges and their AS numbers.
 
 All `asn:` rules in one compilation use the same table or read error. A new
 compilation checks the file again, so replacing it cannot mix versions

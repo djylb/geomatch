@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -145,6 +146,40 @@ func (t *ASNTable) Len() int {
 		return 0
 	}
 	return len(t.v4) + len(t.v6)
+}
+
+// ASNEntry is an address range and the AS number it maps to. Both First
+// and Last are included in the range.
+type ASNEntry struct {
+	First, Last netip.Addr
+	ASN         uint32
+}
+
+// Entries iterates the disjoint ranges counted by Len, IPv4 first and
+// in ascending address order within each family. Nested and duplicate
+// input blocks are resolved as in Lookup, and adjacent ranges with the
+// same AS number are merged. An AS number may occur in multiple entries.
+// A nil table yields no entries.
+func (t *ASNTable) Entries() iter.Seq[ASNEntry] {
+	return func(yield func(ASNEntry) bool) {
+		if t == nil {
+			return
+		}
+		for _, s := range t.v4 {
+			first := addrOf(u128{lo: uint64(s.lo)}, 32)
+			last := addrOf(u128{lo: uint64(s.hi)}, 32)
+			if !yield(ASNEntry{First: first, Last: last, ASN: s.asn}) {
+				return
+			}
+		}
+		for _, s := range t.v6 {
+			first := addrOf(u128{hi: s.lo[0], lo: s.lo[1]}, 128)
+			last := addrOf(u128{hi: s.hi[0], lo: s.hi[1]}, 128)
+			if !yield(ASNEntry{First: first, Last: last, ASN: s.asn}) {
+				return
+			}
+		}
+	}
 }
 
 // asnBlock is a block of a file: an address range and its AS number.

@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -74,6 +75,47 @@ func TestASNLookup(t *testing.T) {
 	}
 	if a := testing.AllocsPerRun(100, func() { tab.Lookup(netip.MustParseAddr("2001:db8:1::5")) }); a != 0 {
 		t.Errorf("Lookup allocates %v", a)
+	}
+}
+
+func TestASNEntries(t *testing.T) {
+	tab, err := ReadASN(strings.NewReader(asnFixture+"10.1.2.0/24,64503\n"), GeoLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := func(first, last string, asn uint32) ASNEntry {
+		return ASNEntry{First: netip.MustParseAddr(first), Last: netip.MustParseAddr(last), ASN: asn}
+	}
+	want := []ASNEntry{
+		entry("10.0.0.0", "10.0.255.255", 64500),
+		entry("10.1.0.0", "10.1.1.255", 64501),
+		entry("10.1.2.0", "10.1.2.255", 64503),
+		entry("10.1.3.0", "10.1.255.255", 64501),
+		entry("10.2.0.0", "10.255.255.255", 64500),
+		entry("100.64.0.0", "100.127.255.255", 64560),
+		entry("192.0.2.0", "192.0.2.127", 64510),
+		entry("198.51.100.0", "198.51.101.255", 64520),
+		entry("203.0.113.0", "203.0.113.255", 64540),
+		entry("255.255.255.255", "255.255.255.255", 64550),
+		entry("::", "::ffff:ffff:ffff", 64570),
+		entry("2001:db8::", "2001:db8:0:ffff:ffff:ffff:ffff:ffff", 64530),
+		entry("2001:db8:1::", "2001:db8:1:ffff:ffff:ffff:ffff:ffff", 64531),
+		entry("2001:db8:2::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", 64530),
+	}
+	entries := tab.Entries()
+	for got := range entries {
+		if got != want[0] {
+			t.Fatalf("first entry = %v, want %v", got, want[0])
+		}
+		break
+	}
+	if got := slices.Collect(entries); len(got) != tab.Len() || !slices.Equal(got, want) {
+		t.Errorf("Entries = %v, want %v", got, want)
+	}
+	for _, empty := range []*ASNTable{nil, {}} {
+		for got := range empty.Entries() {
+			t.Errorf("empty table yielded %v", got)
+		}
 	}
 }
 
