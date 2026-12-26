@@ -73,9 +73,18 @@ func TestPackedDomainTable(t *testing.T) {
 	}
 }
 
+func tableOf(tb testing.TB, names map[string]uint8) *domainTable {
+	tb.Helper()
+	table := newDomainTable(names)
+	if table == nil {
+		tb.Fatal("no table")
+	}
+	return table
+}
+
 func TestPackedNameBounds(t *testing.T) {
 	over := strings.Repeat("a", 256)
-	table := newDomainTable(map[string]uint8{over: nameExact, over[:254]: nameSub, "ok": nameExact})
+	table := tableOf(t, map[string]uint8{over: nameExact, over[:254]: nameSub, "ok": nameExact})
 	if !table.match("OK") || table.match(over) || len(table.data) != 4 {
 		t.Fatal("overlong name entered the packed records")
 	}
@@ -99,7 +108,7 @@ func TestDomainSlotBudget(t *testing.T) {
 	for i := range 9 {
 		names[strconv.Itoa(i)] = nameExact
 	}
-	table := newDomainTable(names)
+	table := tableOf(t, names)
 	if len(table.slots) != 14 {
 		t.Fatalf("got %d slots for %d names", len(table.slots), len(names))
 	}

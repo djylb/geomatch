@@ -140,7 +140,7 @@ func BenchmarkDomainMiss(b *testing.B) {
 	for i := range 170000 {
 		names["site"+strconv.Itoa(i)+".example"] = nameExact | nameSub
 	}
-	table := newDomainTable(names)
+	table := tableOf(b, names)
 	hosts := make([]string, 4096)
 	for i := range hosts {
 		hosts[i] = "x.site" + strconv.Itoa(i+len(names)) + ".example"
