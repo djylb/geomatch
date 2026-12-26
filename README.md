@@ -330,6 +330,25 @@ They may read the entire file and return an error if any entry fails to load. Us
 `ASNTable.Lookup` for the originating AS number and `FindIP` or
 `FindDomain` for the actual routing decision.
 
+### Countries
+
+Call `geo.Countries()` once per load of `GeoFiles.IP` and share the immutable
+table across requests. Calling it again after file replacement returns a new
+table. Only two ASCII letters count as a country code. Named and inverse
+lists are ignored. The longest prefix wins, then the alphabetically first
+code. Lookup ignores zones, treats mapped addresses as IPv4 and returns
+`false` for invalid or unmatched addresses.
+
+```go
+countries, err := geo.Countries()
+if err != nil {
+	return err
+}
+if code, ok := countries.Lookup(ip); ok {
+	fmt.Println(code)
+}
+```
+
 ### AS numbers
 
 `GeoFiles.ASN` names a text file of address blocks and the AS numbers that

@@ -17,8 +17,12 @@ import (
 type IPTable[T any] struct {
 	fallback T
 	rules    []Routed[T]
-	v4       []boundary[uint32]
-	v6       []boundary[u128]
+	ipBoundaries
+}
+
+type ipBoundaries struct {
+	v4 []boundary[uint32]
+	v6 []boundary[u128]
 }
 
 type boundary[K comparable] struct {
@@ -113,8 +117,7 @@ func (r Router[T]) FlattenIP() (*IPTable[T], error) {
 		}
 	}
 	t.rules = tight(t.rules)
-	t.v4 = sweep(t.v4, count, cmp.Compare[uint32])
-	t.v6 = sweep(t.v6, count, u128.cmp)
+	t.finish(count)
 	for i, m := range sources {
 		if m.Stale() {
 			return nil, fmt.Errorf("%w (route %d)", ErrStaleGeoData, i)
@@ -125,7 +128,7 @@ func (r Router[T]) FlattenIP() (*IPTable[T], error) {
 
 // The ranges of a rule are disjoint. Toggle at each start and just past
 // each end, with one extra toggle at zero for a complement.
-func (t *IPTable[T]) add(v4 []range4, v6 []range6, id int32, inverse bool) {
+func (t *ipBoundaries) add(v4 []range4, v6 []range6, id int32, inverse bool) {
 	if inverse {
 		t.v4 = append(t.v4, boundary[uint32]{0, id})
 		t.v6 = append(t.v6, boundary[u128]{u128{}, id})
@@ -142,6 +145,11 @@ func (t *IPTable[T]) add(v4 []range4, v6 []range6, id int32, inverse bool) {
 			t.v6 = append(t.v6, boundary[u128]{next, id})
 		}
 	}
+}
+
+func (t *ipBoundaries) finish(count int32) {
+	t.v4 = sweep(t.v4, count, cmp.Compare[uint32])
+	t.v6 = sweep(t.v6, count, u128.cmp)
 }
 
 // sweep maintains a tournament tree. Each leaf is its rule number
@@ -195,8 +203,16 @@ func (t *IPTable[T]) FindIP(ip netip.Addr) Routed[T] {
 	if t == nil {
 		return Routed[T]{Index: -1}
 	}
+	id := t.lookup(ip, len(t.rules))
+	if id < len(t.rules) {
+		return t.rules[id]
+	}
+	return Routed[T]{Target: t.fallback, Index: -1}
+}
+
+func (t *ipBoundaries) lookup(ip netip.Addr, fallback int) int {
 	ip = normalAddr(ip)
-	id := len(t.rules)
+	id := fallback
 
 	if ip.Is4() {
 		v := v4Uint(ip)
@@ -211,10 +227,7 @@ func (t *IPTable[T]) FindIP(ip netip.Addr) Routed[T] {
 			id = int(t.v6[i-1].rule)
 		}
 	}
-	if id < len(t.rules) {
-		return t.rules[id]
-	}
-	return Routed[T]{Target: t.fallback, Index: -1}
+	return id
 }
 
 // RouteIP returns the target of ip.

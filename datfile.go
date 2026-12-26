@@ -18,13 +18,15 @@ import (
 // datFile is the index of one version of a file and the entries compiled
 // from it, which every Matcher compiled with the GeoData shares.
 type datFile struct {
-	info     *fileVersion
-	index    map[string]span      // by upper-case code
-	kinds    map[string]recKind   // of the codes read so far
-	ipSets   weakCache[geoIPSet]  // by code
-	siteSets weakCache[domainSet] // by code and attributes
-	data     []byte               // the contents of a file without ReadAt
-	mu       sync.Mutex
+	countries *CountryTable
+	countryMu sync.Mutex // serializes country builds for this version
+	info      *fileVersion
+	index     map[string]span      // by upper-case code
+	kinds     map[string]recKind   // of the codes read so far
+	ipSets    weakCache[geoIPSet]  // by code
+	siteSets  weakCache[domainSet] // by code and attributes
+	data      []byte               // the contents of a file without ReadAt
+	mu        sync.Mutex
 }
 
 type span struct{ off, n int64 }
@@ -123,7 +125,7 @@ type domainVisitor func(Domain, *hostRegexp)
 
 func decodeRecord(name, code string, rec []byte, isIP bool, visit domainVisitor) (geo GeoIP, err error) {
 	if isIP {
-		geo, err = decodeGeoIP(rec)
+		geo.Inverse, err = decodeGeoIP(rec, func(p netip.Prefix) { geo.Prefixes = append(geo.Prefixes, p) })
 	} else {
 		err = decodeGeoSite(rec, visit)
 	}
@@ -242,8 +244,8 @@ func fileField(r io.ReaderAt, off, end int64, buf []byte) (num uint64, typ int, 
 // decodeGeoIP decodes a GeoIP message: code (1), CIDRs (2) and reverse_match
 // (3). Each CIDR holds the address bytes (1) and the prefix length (2);
 // malformed CIDRs invalidate the record.
-func decodeGeoIP(rec []byte) (GeoIP, error) {
-	var geo GeoIP
+func decodeGeoIP(rec []byte, visit func(netip.Prefix)) (bool, error) {
+	var inverse bool
 	r := protoReader{b: rec}
 	for {
 		num, typ, ok := r.next()
@@ -253,19 +255,19 @@ func decodeGeoIP(rec []byte) (GeoIP, error) {
 		switch {
 		case num == 2 && typ == wireBytes:
 			if p, ok := decodeCIDR(r.bytes()); ok {
-				geo.Prefixes = append(geo.Prefixes, p)
+				visit(p)
 			} else {
-				return GeoIP{}, errProto
+				return false, errProto
 			}
 		case num == 3 && typ == wireVarint:
-			geo.Inverse = r.varint() != 0
+			inverse = r.varint() != 0
 		case num == 2 || num == 3 || num == 1 && typ != wireBytes:
-			return GeoIP{}, errProto
+			return false, errProto
 		default:
 			r.skip(typ)
 		}
 	}
-	return geo, r.err
+	return inverse, r.err
 }
 
 func decodeCIDR(msg []byte) (netip.Prefix, bool) {
