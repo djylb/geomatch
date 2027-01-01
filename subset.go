@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 )
@@ -123,7 +124,7 @@ func (s *Subset) prefix() (int, error) {
 			if k == 0 {
 				return 0, nil
 			}
-			if k < 0 || size > uint64(s.left)+uint64(len(s.buf)) {
+			if k < 0 || size > math.MaxInt64 || int64(size)-int64(len(s.buf)) > s.left {
 				return 0, errProto
 			}
 			s.remaining = int64(size)
@@ -136,20 +137,21 @@ func (s *Subset) prefix() (int, error) {
 		}
 		return len(s.buf) - len(r.b), r.err
 	}
-	size, k := binary.Uvarint(s.buf[n:])
+	length, k := binary.Uvarint(s.buf[n:])
 	if k == 0 {
 		return 0, nil
 	}
-	if k < 0 || size > uint64(s.record) {
+	if k < 0 || length > math.MaxInt64 || int64(length) > s.record {
 		return 0, errGeoLimit
 	}
+	size := int64(length)
 	h := n + k
-	b := s.buf[h:][:min(uint64(len(s.buf)-h), size)]
+	b := s.buf[h:][:min(int64(len(s.buf)-h), size)]
 	r := protoReader{b: b}
 	for {
 		num, typ, ok := r.next()
 		if !ok {
-			if uint64(len(b)) < size {
+			if int64(len(b)) < size {
 				return 0, nil
 			}
 			// A complete record without a code cannot be selected.
@@ -164,7 +166,7 @@ func (s *Subset) prefix() (int, error) {
 		}
 		c := r.bytes()
 		if r.err != nil {
-			if uint64(len(b)) < size {
+			if int64(len(b)) < size {
 				return 0, nil
 			}
 			return 0, errProto
@@ -174,7 +176,7 @@ func (s *Subset) prefix() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		s.remaining = int64(size) - int64(used-h)
+		s.remaining = size - int64(used-h)
 		s.copying = take
 		if take {
 			_, err = s.dst.Write(s.buf[:used])
